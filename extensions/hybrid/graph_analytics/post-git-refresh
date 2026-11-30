@@ -1,0 +1,9 @@
+#!/bin/sh
+# Invoke this from an existing post-commit or post-merge hook.
+set -eu
+root=$(git rev-parse --show-toplevel)
+extension=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+export DO_NOT_TRACK=1 CODEGRAPH_TELEMETRY=0
+"${CODEGRAPH_BIN:-codegraph}" sync "$root"
+cd "$extension"
+exec "${HYBRID_PYTHON:-python}" -m cobol_lineage.build "$root" --analytics

@@ -1,0 +1,86 @@
+# CodeGraph Hybrid
+
+This opt-in extension joins the local CodeGraph symbol index with COBOL record layouts, Python ETL columns, and R model inputs. The standard CodeGraph installation can keep its existing index and auto-sync. The extension reads the SQLite index in a read transaction and writes its own artifacts beneath the indexed project's `.codegraph/hybrid/`.
+
+## Run locally
+
+Prerequisites are CodeGraph, Git, Python 3.10 or later, and (for analytics) R with `igraph`, `jsonlite`, and `ggplot2`. Install or provision those dependencies before running offline. From this extension's directory:
+
+```sh
+python -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+
+export DO_NOT_TRACK=1 CODEGRAPH_TELEMETRY=0
+PROJECT=/absolute/path/to/project
+codegraph init --yes "$PROJECT"  # first index only
+.venv/bin/python -m cobol_lineage.build "$PROJECT" --analytics
+```
+
+Use `--watch` to refresh the lineage after saves, additions, and deletions of relevant files. Add `--analytics` to also refresh the risk artifacts on saves. With Git hooks, call `/absolute/path/to/graph_analytics/post-git-refresh` from your existing `post-commit` and `post-merge` hooks. Set `HYBRID_PYTHON` and `CODEGRAPH_BIN` in the hook if the configured executables are outside `PATH`. The hook syncs the upstream index before recomputing metrics. Watcher refreshes and hook refreshes serialize through a local SQLite lock.
+
+The extension uses subprocesses and stdio locally. It never executes or imports the COBOL, Python, or R programs it analyzes. The downstream MCP client controls what it sends to its own model provider. Use a local model/client when source and derived metadata must stay entirely on the machine.
+
+## Describe data boundaries
+
+Place `codegraph-hybrid.json` at the analyzed repository root. For example:
+
+```json
+{
+  "aliases": {
+    "ACCT.SALES.DAILY": "sales.txt"
+  },
+  "contracts": [
+    {
+      "copybook": "copybooks/sales.cpy",
+      "dataset": "sales.txt",
+      "columns": {
+        "SALES.AMOUNT": "amount",
+        "SALES.REGION": "region"
+      }
+    }
+  ],
+  "critical_fields": ["copybooks/sales.cpy:SALES.AMOUNT"],
+  "test_patterns": ["test_*.py", "*_test.py", "test-*.R", "tests/*.R"]
+}
+```
+
+Dataset labels match literally unless mapped with an alias. For table names shared by several databases, use distinct aliases or source literals. A contract can replace automatic binding for the same copybook and dataset. Omit `columns` to use the COBOL field names as serialized column names. Each critical field must have a unique declaration and a downstream R model variable. Failed validation preserves the previous lineage snapshot.
+
+The first implementation recognizes these static source patterns:
+
+- COBOL copybooks with levels 01–49, common unedited DISPLAY, COMP-3 and binary pictures, fixed OCCURS, groups, and sibling REDEFINES. Offsets are zero-based and use 2/4/8-byte binary storage. Variable-sized, aligned and edited layouts require further dialect support. Repeated fields and FILLER are excluded from automatic dataset mapping.
+- JCL with literal `EXEC PGM=` and `DD DSN=`, joined through COBOL `SELECT … ASSIGN`, `FD`, and `COPY`. Map dataset names to cache, CSV, Parquet or table names with aliases where appropriate. Cataloged procedures, symbol expansion and inline FD records require explicit contracts or additional analysis.
+- Python top-level literal reader/writer calls for pandas, Polars, and PyArrow, common schema dictionaries, dataframe column assignments, and simple Polars `with_columns` expressions. Versioned dataframe columns record transforms and casts. R extraction recognizes literal arrow/CSV reads, `DBI::dbReadTable`, simple dplyr pipelines (`select` and `rename`), and single-line `lm`, `glm`, and `aov` formulas with explicit `data`.
+- Field churn counts commits touching declaration lines of the same field name within a copybook. File churn uses up to 250 first-parent commits available locally. Co-change reports candidates with at least two co-occurrences and Jaccard affinity of at least 0.5, discounting bulk commits and direct static links. Shallow clones limit history.
+
+The scanner uses tracked and unignored source files under the Git root. This is static inference. Dynamic file or SQL expressions, complex projections, runtime branches, and dataframe schemas that depend on live data are outside the covered patterns. Inspect `diagnostics` in the lineage artifact for rejected layouts and unresolved bindings.
+
+## Connect an MCP client
+
+Configure a stdio MCP server using the virtual environment's Python executable. Example for Codex:
+
+```toml
+[mcp_servers.codegraph]
+command = "/absolute/path/to/extensions/hybrid/.venv/bin/python"
+args = ["-m", "mcp_proxy.server", "/absolute/path/to/project"]
+cwd = "/absolute/path/to/extensions/hybrid"
+```
+
+Use the same command, arguments, and working directory in other stdio MCP clients. Pass `--codegraph /absolute/path/to/codegraph` if the client cannot find the CLI on its PATH.
+
+The proxy exposes the upstream CodeGraph tools and three additional tools:
+
+- `trace_data_field(campo)` follows data flow from a COBOL field, returning byte layout, boundary evidence and precision alerts. Accepts a field name, qualified name, or `copybook:qualified-name`.
+- `safe_blast_radius(simbolo)` combines upstream structural dependencies with downstream lineage, uses signatures as short context, and prioritizes alerts and branch changes relative to its merge base with main or master, plus local edits and untracked files. Set `diff_base` in the config for another base. It follows one, two or three hops for low, medium and critical risk respectively. A missing or mismatched risk snapshot uses three hops and is reported.
+- `suggest_test_scope(diff)` takes a unified Git diff and uses a greedy coverage heuristic to suggest linked tests and R scripts. It reports changed paths without linked validation.
+
+`--budget` caps visible tool text in UTF-8 bytes, defaulting to 8192. This provides a conservative text-token budget for byte-based tokenizers. It excludes MCP framing and measures neither model-specific tokens nor accumulated session context. Enable `--metrics` to write per-call upstream and proxy text sizes to a local JSONL file. This isolates proxy-side savings for the same native response.
+
+## Local artifacts and validation
+
+- `lineage_graph.json` contains field, column and model edges with evidence.
+- `node_risk.parquet` contains weighted betweenness, PageRank, cross-stack fan-in/fan-out, churn and co-change metrics. Its generation ID ties it to a lineage snapshot.
+- `cochange.json` and `hotspots.png` support human review.
+- `budget_metrics.jsonl` records text sizes for native calls when metrics are enabled.
+
+From this directory run `.venv/bin/python -m unittest discover -s tests -v`. Set `HYBRID_CODEGRAPH_BIN` to a built CLI to include the native MCP integration test, and put `Rscript` on PATH or set `HYBRID_RSCRIPT` to include the analytics test.
