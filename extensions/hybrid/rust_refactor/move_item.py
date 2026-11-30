@@ -1,0 +1,183 @@
+"""Move a Rust module item using the inclusive line range reported by CodeGraph."""
+
+import argparse
+import difflib
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+from tree_sitter import Language, Parser
+import tree_sitter_rust
+
+ITEMS = {"function_item", "struct_item", "enum_item", "type_item", "const_item",
+         "static_item", "trait_item", "union_item"}
+
+
+def run(root, *command, data=None):
+    result = subprocess.run(command, cwd=root, input=data, capture_output=True)
+    if result.returncode:
+        raise ValueError(f"{' '.join(command)} failed:\n{result.stderr.decode(errors='replace')}")
+    return result.stdout
+
+
+def rust_path(root, value):
+    path = root / value
+    if (Path(value).is_absolute() or path.resolve() != path or not path.is_relative_to(root)
+            or path.suffix != ".rs" or not re.fullmatch(r"[A-Za-z0-9_./-]+", value)
+            or ".." in Path(value).parts or ".git" in Path(value).parts):
+        raise ValueError("Use project-relative Rust paths with no symlinks or parent traversal.")
+    if not path.parent.is_dir():
+        raise ValueError(f"Directory does not exist: {path.parent}")
+    return path
+
+
+def parse(parser, value, path):
+    tree = parser.parse(value)
+    if tree.root_node.has_error:
+        raise ValueError(f"Rust syntax check failed for {path}.")
+    return tree.root_node
+
+
+def item_bounds(parser, source, first, last, symbol):
+    nodes = parse(parser, source, "source").named_children
+    matches = [(index, node) for index, node in enumerate(nodes)
+               if node.type in ITEMS and first - 1 <= node.start_point.row
+               and node.end_point.row == last - 1]
+    if len(matches) != 1 or not 1 <= first <= last:
+        raise ValueError("Range must identify one complete top-level Rust item.")
+    index, node = matches[0]
+    name = node.child_by_field_name("name")
+    if name is None or name.text.decode() != symbol:
+        raise ValueError(f"The range does not match the named item {symbol!r}. Refresh the index.")
+    start = node.start_byte
+    for preceding in reversed(nodes[:index]):
+        gap = source[preceding.end_byte:start].replace(b"\r\n", b"\n")
+        is_doc = preceding.type in {"line_comment", "block_comment"} and preceding.text.startswith(
+            (b"///", b"/**"))
+        if ((preceding.type != "attribute_item" and not is_doc)
+                or gap.strip() or gap.count(b"\n") > 1):
+            break
+        start = preceding.start_byte
+    if first - 1 < source.count(b"\n", 0, start):
+        raise ValueError("Range starts before the item and its attached attributes or documentation.")
+    line_start = source.rfind(b"\n", 0, start) + 1
+    line_end = source.find(b"\n", node.end_byte)
+    line_end = len(source) if line_end == -1 else line_end + 1
+    if source[line_start:start].strip() or source[node.end_byte:line_end].strip():
+        raise ValueError("The item requires its own lines.")
+    return node, line_start, line_end
+
+
+def statements(parser, additions, newline, allowed):
+    combined = newline.join(item.encode() for item in additions)
+    if not combined:
+        return b""
+    nodes = parse(parser, combined, "added declarations").named_children
+    if not nodes or any(node.type not in allowed for node in nodes):
+        raise ValueError("Supply explicit use declarations or an external module declaration.")
+    if any(node.type == "mod_item" and node.child_by_field_name("body") for node in nodes):
+        raise ValueError("Only external module declarations can be added.")
+    return combined + newline
+
+
+def changes(root, args):
+    source_path = rust_path(root, args.source)
+    dest_path = rust_path(root, args.destination)
+    if source_path == dest_path:
+        raise ValueError("Source and destination must be different files.")
+    source = source_path.read_bytes()
+    dest = dest_path.read_bytes() if dest_path.exists() else None
+    parser = Parser(Language(tree_sitter_rust.language()))
+    node, begin, end = item_bounds(parser, source, args.first, args.last, args.symbol)
+    item = source[begin:end]
+    newline = b"\r\n" if b"\r\n" in source else b"\n"
+    if args.visibility is not None:
+        existing = next((child for child in node.children if child.type == "visibility_modifier"), None)
+        left = existing.start_byte if existing else node.start_byte
+        right = existing.end_byte if existing else left
+        while right < node.end_byte and source[right:right + 1] in (b" ", b"\t"):
+            right += 1
+        visibility = {"private": b"", "parent": b"pub(super) ", "crate": b"pub(crate) ",
+                      "public": b"pub "}[args.visibility]
+        item = source[begin:left] + visibility + source[right:end]
+    src_extra = statements(parser, args.source_add, newline, {"use_declaration", "mod_item"})
+    dst_extra = statements(parser, args.dest_use, newline, {"use_declaration"})
+    prior = dest or b""
+    separator = newline if prior.endswith(b"\n") else newline * 2 if prior else b""
+    src_after = source[:begin] + src_extra + source[end:]
+    dst_after = prior + separator + dst_extra + item
+    parse(parser, src_after, args.source)
+    parse(parser, dst_after, args.destination)
+    return [(args.source, source, src_after), (args.destination, dest, dst_after)]
+
+
+def patch_bytes(files):
+    patch = []
+    for path, before, after in files:
+        if before is None:
+            patch.extend([f"diff --git a/{path} b/{path}\n", "new file mode 100644\n"])
+        lines = difflib.unified_diff(
+            (before or b"").decode().splitlines(keepends=True), after.decode().splitlines(keepends=True),
+            "/dev/null" if before is None else f"a/{path}", f"b/{path}",
+        )
+        for line in lines:
+            patch.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
+    return "".join(patch).encode()
+
+
+def inventory(root, cargo_args):
+    output = run(root, "cargo", "test", *cargo_args, "--", "--list")
+    return sorted(line for line in output.splitlines() if line.endswith((b": test", b": benchmark")))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source")
+    parser.add_argument("first", type=int)
+    parser.add_argument("last", type=int)
+    parser.add_argument("symbol")
+    parser.add_argument("destination")
+    parser.add_argument("--source-add", action="append", default=[], help="Explicit external mod or use declaration")
+    parser.add_argument("--dest-use", action="append", default=[], help="Explicit use declaration at destination")
+    parser.add_argument("--visibility", choices=("private", "parent", "crate", "public"))
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--verify-tests", action="store_true")
+    parser.add_argument("--cargo-arg", action="append", default=[], help="Cargo test option, e.g. --cargo-arg=--workspace")
+    args = parser.parse_args()
+    if args.verify_tests and not args.apply:
+        parser.error("--verify-tests requires --apply")
+    try:
+        root = Path(run(Path.cwd(), "git", "rev-parse", "--show-toplevel").decode().strip())
+        files = changes(root, args)
+        patch = patch_bytes(files)
+        if args.apply:
+            baseline = inventory(root, args.cargo_arg) if args.verify_tests else None
+            for name, before, _ in files:
+                path = root / name
+                current = path.read_bytes() if path.exists() else None
+                if current != before:
+                    raise ValueError(f"{name} changed while preparing the move.")
+            run(root, "git", "apply", "--whitespace=nowarn", "-", data=patch)
+            if baseline is not None:
+                try:
+                    if inventory(root, args.cargo_arg) != baseline:
+                        raise ValueError("Cargo test inventory changed.")
+                except (ValueError, OSError) as failure:
+                    try:
+                        run(root, "git", "apply", "--reverse", "--whitespace=nowarn", "-", data=patch)
+                    except (ValueError, OSError) as rollback:
+                        raise ValueError(f"{failure}\nRollback failed: {rollback}") from rollback
+                    raise ValueError(f"{failure}\nMove reverted.") from failure
+        print(f"{'Moved' if args.apply else 'Preview'} {args.symbol}: "
+              f"{args.source}:{args.first}-{args.last} -> {args.destination}")
+        if args.verify_tests:
+            print(f"Cargo inventory unchanged ({len(baseline)} tests and benchmarks).")
+    except (ValueError, OSError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

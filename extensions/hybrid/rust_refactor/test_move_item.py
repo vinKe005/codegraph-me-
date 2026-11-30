@@ -1,0 +1,70 @@
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).with_name("move_item.py").resolve()
+SOURCE = """pub struct Input(pub u32);
+
+/// Evaluate the input.
+#[inline]
+fn evaluate(input: Input) -> u32 {
+    input.0 + 1
+}
+
+#[test]
+fn test_evaluate() {
+    assert_eq!(evaluate(Input(2)), 3);
+}
+"""
+
+
+class MoveItemTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        (self.root / "src").mkdir()
+        self.source = self.root / "src/lib.rs"
+        self.source.write_text(SOURCE)
+        self.destination = self.root / "src/evaluation.rs"
+        (self.root / "Cargo.toml").write_text(
+            '[package]\nname = "move-fixture"\nversion = "0.1.0"\nedition = "2021"\n'
+        )
+
+    def move(self, *options):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "src/lib.rs", "5", "7", "evaluate", "src/evaluation.rs",
+             "--source-add", "mod evaluation;", "--source-add", "use evaluation::evaluate;",
+             "--dest-use", "use crate::Input;", "--visibility", "parent", *options],
+            cwd=self.root, capture_output=True, text=True,
+        )
+
+    def test_preview_and_move_preserve_the_body_and_attributes(self):
+        preview = self.move()
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertNotIn("input.0", preview.stdout)
+        self.assertEqual(self.source.read_text(), SOURCE)
+        self.assertFalse(self.destination.exists())
+        result = self.move("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("fn evaluate", self.source.read_text())
+        self.assertIn("/// Evaluate the input.\n#[inline]\npub(super) fn evaluate", self.destination.read_text())
+        self.assertIn("    input.0 + 1\n", self.destination.read_text())
+
+    @unittest.skipUnless(shutil.which("cargo"), "Cargo unavailable")
+    def test_cargo_inventory_and_failed_validation_rollback(self):
+        result = self.move("--apply", "--verify-tests", "--dest-use", "use crate::Missing;")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Move reverted", result.stderr)
+        self.assertEqual(self.source.read_text(), SOURCE)
+        self.assertFalse(self.destination.exists())
+        result = self.move("--apply", "--verify-tests")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("inventory unchanged (1 tests", result.stdout)
+        subprocess.run(["cargo", "test", "--quiet"], cwd=self.root, check=True, capture_output=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

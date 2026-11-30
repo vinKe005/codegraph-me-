@@ -129,3 +129,34 @@ rewrites, automatic cast/filler insertion, and GnuCOBOL/Ruff/mypy/lintr quality 
 the current implementation. Run the affected project tests before merging. The token meter
 covers mutation tool responses. `--metrics` also records serialized tool argument sizes for comparison runs. The proposed
 70–85% end-to-end reduction remains unmeasured.
+
+## Move an item between Rust modules
+
+Install the optional dependencies with `python -m pip install -r rust_refactor/requirements.txt`.
+Run the script from the repository being refactored. Take the symbol name and inclusive line
+interval from CodeGraph. The preview prints the source and destination without loading the
+item body into the agent context. For example, to move `evaluate` from `src/lib.rs` into
+a new child module:
+
+```sh
+python /path/to/hybrid/rust_refactor/move_item.py src/lib.rs 120 319 evaluate src/evaluation.rs \
+  --source-add 'mod evaluation;' \
+  --source-add 'use evaluation::evaluate;' \
+  --dest-use 'use crate::Input;' \
+  --visibility parent
+```
+
+Add `--apply` to perform the move. Attached doc comments and attributes travel with the
+item. Supply imports, external module declarations and visibility explicitly for the actual
+module layout. Use a `pub use` declaration when the old public path must remain available.
+The script checks Rust syntax before and after planning and applies one patch to both paths.
+
+Add `--verify-tests --cargo-arg=--workspace` to compare the Cargo test inventory before and
+after applying and reverse the patch if the inventory changes or listing fails. This compiles
+the selected tests and compares names and counts. Run the project gate to verify execution.
+Inspect the move with `git diff -M --color=always --color-moved`. For a newly created destination,
+use `git add -N -- src/evaluation.rs` before inspecting it in the working-tree diff.
+
+For cross-crate renames, use rust-analyzer's LSP `textDocument/rename` in a client that supports
+the returned workspace edits. The move command leaves name resolution to the Rust compiler
+and your project gate.
