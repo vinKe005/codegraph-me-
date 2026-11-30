@@ -45,7 +45,7 @@ def source_file(root, name):
     path = root / relative
     if (relative.is_absolute() or ".." in relative.parts
             or path.resolve() != path or not path.is_file()
-            or (name != CONFIG and path.suffix.lower() not in {".cpy", ".py", ".r"})):
+            or (name != CONFIG and path.suffix.lower() not in {".cpy", ".py", ".r", ".rs"})):
         raise ValueError(f"Unsupported source path: {name}")
     return path
 
@@ -196,6 +196,14 @@ class MutationEngine:
         path = node["path"]
         originals = {path: source_file(self.root, path).read_bytes()}
         data = originals[path]
+        if operation == "rename" and node.get("language") == "rust":
+            if anchors or position:
+                raise ValueError("Rust renames use semantic workspace edits supplied by rust-analyzer.")
+            from .rust_rename import rename_files
+
+            files = rename_files(self.root, source_file(self.root, path), node, value)
+            return self._stage(graph, [node_id], files, ["Semantic Rust workspace rename."])
+
         edits = {path: []}
         syntax = {}
         fixed_lines = set()
@@ -396,6 +404,9 @@ class MutationEngine:
                 ]
             if before_config != config:
                 files[CONFIG] = original, (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode()
+        return self._stage(graph, [node_id, *(request["node_id"] for request in anchors)], files, notes)
+
+    def _stage(self, graph, roots, files, notes):
         if not files:
             raise ValueError("The mutation would change no files.")
         tx_id = uuid.uuid4().hex
@@ -403,7 +414,7 @@ class MutationEngine:
             db.execute("INSERT INTO plans VALUES (?, 'previewed')", (tx_id,))
             db.executemany("INSERT INTO files VALUES (?, ?, ?, ?)",
                            ((tx_id, name, before, after) for name, (before, after) in files.items()))
-        affected, _ = graph.walk([node_id, *(request["node_id"] for request in anchors)], graph.impact, depth=3)
+        affected, _ = graph.walk(roots, graph.impact, depth=3)
         scores = [graph.risk[node]["score"] for node in affected if node in graph.risk]
         risk = max(scores, default=None)
         note = f"R risk {risk:.3f}" if risk is not None else "R risk unavailable"

@@ -105,7 +105,7 @@ background writers for that checkout idle during mutations.
 
 | Tool | Supported edits |
 | --- | --- |
-| `graph_rename_symbol(node_id, new_name, anchors, propagate=True)` | Rename a COPYBOOK data name, sibling REDEFINES, and matching downstream Python and R syntax nodes. Matching contract columns and critical-field paths follow the rename. Set `propagate=False` for explicit anchors only. |
+| `graph_rename_symbol(node_id, new_name, anchors, propagate=True)` | Rename a COPYBOOK data name, sibling REDEFINES, and matching downstream Python and R syntax nodes, or request a semantic Rust rename. Matching contract columns and critical-field paths follow the rename. Set `propagate=False` for explicit anchors only. |
 | `graph_alter_field_type(field_id, new_pic, anchors)` | Replace a single-line COBOL PIC and recalculate layout. Supply consumer type changes or casts through `anchors`. |
 | `graph_add_field(parent_record_id, name, picture)` | Insert an elementary field as the first child of a COPYBOOK group. |
 | `graph_patch_node_logic(node_id, anchors)` | Apply exact source replacements within a Python node. |
@@ -163,9 +163,14 @@ the selected tests and compares names and counts. Run the project gate to verify
 Inspect the move with `git diff -M --color=always --color-moved`. For a newly created destination,
 use `git add -N -- src/evaluation.rs` before inspecting it in the working-tree diff.
 
-For cross-crate renames, use rust-analyzer's LSP `textDocument/rename` in a client that supports
-the returned workspace edits. The move command leaves name resolution to the Rust compiler
-and your project gate.
+For a Rust rename, use `graph_mutation_targets` to find the declaration and pass its ID to
+`graph_rename_symbol`. The MCP starts a local rust-analyzer, waits for workspace indexing, and
+requests LSP `textDocument/rename`. Install Cargo and rust-analyzer, or set
+`HYBRID_RUST_ANALYZER` to the analyzer executable. The returned edits to existing workspace
+Rust files are staged for the standard preview, commit, and rollback workflow. Rust renames
+are semantic across the Cargo workspace and use no manual anchors. The `propagate` option
+controls COBOL lineage renames. LSP file operations, such as renaming a module file, are
+rejected. The move command leaves name resolution to the Rust compiler and your project gate.
 
 Add `--risk-report` in an initialized CodeGraph project to refresh the index and show
 incoming and outgoing structural dependencies of the selected Rust item, including

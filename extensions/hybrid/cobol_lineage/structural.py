@@ -14,7 +14,11 @@ def read_index(root):
         nodes = [
             dict(row) for row in db.execute("""
                 SELECT id, name, qualified_name, file_path AS path, language, kind,
-                       start_line AS line, end_line, signature FROM nodes ORDER BY id
+                       start_line AS line, end_line, signature,
+                       CASE WHEN language = 'rust' THEN (
+                           SELECT content_hash FROM files WHERE path = nodes.file_path
+                       ) END AS source_hash
+                  FROM nodes ORDER BY id
             """)
         ]
         edges = [

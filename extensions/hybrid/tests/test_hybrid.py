@@ -14,6 +14,7 @@ from cobol_lineage.graph import Graph
 from cobol_lineage.layout import layout
 from mcp_proxy.mutation import MutationEngine, fixed_columns
 from mcp_proxy.syntax_anchors import python_spans, r_spans
+from mcp_proxy.rust_rename import position_offset
 from mcp_proxy.query import Query, changed_paths
 from mcp_proxy.server import bounded, bounded_tokens, create_server
 
@@ -171,6 +172,50 @@ def independent():
         self.assertIn("model_variable", "\n".join(Query(self.root).trace("TOTAL")))
         config = json.loads((self.root / "codegraph-hybrid.json").read_text())
         self.assertEqual(config["contracts"][0]["columns"]["SALES.TOTAL"], "TOTAL")
+
+    @unittest.skipUnless(os.environ.get("HYBRID_CODEGRAPH_BIN") and shutil.which("cargo")
+                         and (os.environ.get("HYBRID_RUST_ANALYZER") or shutil.which("rust-analyzer")),
+                         "CodeGraph, Cargo and rust-analyzer are required")
+    def test_mcp_rust_rename_across_crates_and_rollback(self):
+        from fastmcp import Client
+
+        binary = os.environ["HYBRID_CODEGRAPH_BIN"]
+        shutil.rmtree(self.root / ".codegraph")
+        self.write("Cargo.toml", '[workspace]\nresolver = "2"\nmembers = ["library", "app"]\n')
+        for crate in ("library", "app"):
+            (self.root / crate / "src").mkdir(parents=True)
+            self.write(f"{crate}/Cargo.toml", f'[package]\nname = "{crate}"\nversion = "0.1.0"\nedition = "2021"\n')
+        with (self.root / "app/Cargo.toml").open("a") as output:
+            output.write('[dependencies]\nlibrary = { path = "../library" }\n')
+        self.write("library/src/lib.rs", "pub fn original() -> u32 { 42 }\n")
+        caller = b'#[test]\r\nfn call() { let _ = "caf\xc3\xa9"; assert_eq!(library::original(), 42); }\r\n'
+        (self.root / "app/src/lib.rs").write_bytes(caller)
+        subprocess.run([binary, "init", "--yes", "--local-only", str(self.root)], cwd=self.root,
+                       check=True, capture_output=True)
+        build(self.root)
+        node_id, = Query(self.root, structure=True).resolve("original")
+
+        async def run():
+            async with Client(create_server(self.root, binary, enable_mutations=True)) as client:
+                result = await client.call_tool("graph_rename_symbol", {"node_id": node_id, "new_name": "renamed"})
+                preview = result.content[0].text
+                self.assertTrue(preview.startswith("Transaction"), preview)
+                self.assertIn("app/src/lib.rs", preview)
+                tx_id = preview.split()[1]
+                self.assertEqual((self.root / "app/src/lib.rs").read_bytes(), caller)
+                applied = await client.call_tool("graph_commit_transaction", {"tx_id": tx_id, "approved": True})
+                self.assertIn("applied", applied.content[0].text)
+                self.assertEqual((self.root / "app/src/lib.rs").read_bytes(), caller.replace(b"original", b"renamed"))
+                subprocess.run(["cargo", "test", "--workspace", "--quiet"], cwd=self.root, check=True, capture_output=True)
+                rolled = await client.call_tool("graph_rollback", {"tx_id": tx_id})
+                self.assertIn("reverted", rolled.content[0].text)
+                self.assertEqual((self.root / "app/src/lib.rs").read_bytes(), caller)
+        asyncio.run(run())
+
+    def test_rust_lsp_utf16_position(self):
+        self.assertEqual(position_offset("é😀value\r\n".encode(), {"line": 0, "character": 3}, "utf-16"), 6)
+        with self.assertRaises(ValueError):
+            position_offset("😀".encode(), {"line": 0, "character": 1}, "utf-16")
 
     def test_oversized_mcp_preview_discards_both_journal_rows(self):
         from fastmcp import Client

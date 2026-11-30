@@ -235,7 +235,7 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
         def graph_rename_symbol(
             node_id: str, new_name: str, anchors: list[EditAnchor] | None = None, propagate: bool = True
         ) -> ToolResult:
-            """Preview a copybook rename and matching downstream Python and R edits."""
+            """Preview a COBOL lineage rename or a semantic Rust workspace rename."""
             return reviewed_preview(lambda: engine.preview("rename", node_id, new_name, anchors or (),
                                                            propagate=propagate))
 
