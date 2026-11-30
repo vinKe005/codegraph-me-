@@ -164,16 +164,29 @@ fit <- lm(value ~ 1, data = model_data)
             async with Client(create_server(self.root, binary, budget=1024, metrics=True)) as client:
                 names = {tool.name for tool in await client.list_tools()}
                 self.assertTrue({"trace_data_field", "safe_blast_radius", "suggest_test_scope",
-                                 "codegraph_explore"}.issubset(names))
+                                 "codegraph_explore", "token_usage"}.issubset(names))
+                empty = await client.call_tool("token_usage", {})
+                self.assertIn("Sem medições", empty.content[0].text)
+                await client.call_tool("trace_data_field", {"campo": "UNKNOWN"})
+                normal = await client.call_tool("token_usage", {})
+                self.assertIn("NORMAL", normal.content[0].text)
+                self.assertIn("1 resposta", normal.content[0].text)
                 native = await client.call_tool("codegraph_explore", {"query": "AMOUNT"})
                 self.assertTrue(native.content[0].text)
                 self.assertLessEqual(len(native.content[0].text.encode()), 1024)
                 trace = await client.call_tool("trace_data_field", {"campo": "AMOUNT"})
                 self.assertIn("COMP-3", trace.content[0].text)
                 self.assertLessEqual(len(trace.content[0].text.encode()), 1024)
+                high = await client.call_tool("token_usage", {})
+                self.assertIn("ALTO", high.content[0].text)
+                self.assertIn("3 respostas", high.content[0].text)
         asyncio.run(run())
-        data = json.loads((self.root / OUTPUT / "budget_metrics.jsonl").read_text())
-        self.assertEqual(data["tool"], "codegraph_explore")
+        records = [json.loads(line) for line in (self.root / OUTPUT / "budget_metrics.jsonl").read_text().splitlines()]
+        self.assertEqual([row["tool"] for row in records],
+                         ["trace_data_field", "codegraph_explore", "trace_data_field"])
+        self.assertEqual(records[0]["level"], "NORMAL")
+        self.assertEqual(records[-1]["level"], "ALTO")
+        self.assertIn("native_bytes", records[1])
 
     def test_unicode_budget(self):
         text = bounded("Crítico " * 100, 129)

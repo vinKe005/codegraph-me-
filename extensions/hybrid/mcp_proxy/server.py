@@ -45,11 +45,27 @@ def bounded_tokens(text, budget, count):
 
 
 class ResponseBudget(Middleware):
-    def __init__(self, root, cap, metrics, token_count):
+    def __init__(self, root, cap, metrics, token_count, budget, high_usage):
         self.root = root
         self.cap = cap
         self.metrics = metrics
         self.token_count = token_count
+        self.budget = budget
+        self.high_usage = high_usage
+        self.calls = 0
+        self.total = 0
+        self.last = None
+
+    def summary(self):
+        unit = "tokens" if self.token_count else "bytes UTF-8"
+        if self.last is None:
+            return f"Sem medições. Limite por resposta de {self.budget} {unit}."
+        sent, percent, level, truncated = self.last
+        status = f"{level} {sent}/{self.budget} {unit} ({percent:.1f}%)"
+        if truncated:
+            status += " · truncada"
+        responses = "resposta" if self.calls == 1 else "respostas"
+        return f"{status}\nTotal {self.total} {unit} em {self.calls} {responses}."
 
     async def on_call_tool(self, context, call_next):
         message = context.message
@@ -58,24 +74,38 @@ class ResponseBudget(Middleware):
             if (self.root / message.arguments["projectPath"]).resolve() != self.root:
                 return ToolResult(content="This hybrid server is scoped to its configured project.")
         result = await call_next(context)
-        if not native:
+        if message.name == "token_usage":
             return result
         raw = "\n".join(block.text for block in result.content if isinstance(block, TextContent))
         if result.structured_content and not raw:
             raw = json.dumps(result.structured_content, ensure_ascii=False)
         text = self.cap(raw)
+        sent_bytes = len(text.encode("utf-8"))
+        sent = self.token_count(text) if self.token_count else sent_bytes
+        percent = 100 * sent / self.budget
+        truncated = text != raw
+        level = "ALTO" if truncated or sent * 100 >= self.budget * self.high_usage else "NORMAL"
+        self.calls += 1
+        self.total += sent
+        self.last = sent, percent, level, truncated
         if self.metrics:
             state = self.root / OUTPUT
             state.mkdir(parents=True, exist_ok=True)
-            record = dict(tool=message.name, native_bytes=len(raw.encode()), proxy_bytes=len(text.encode()))
+            record = dict(tool=message.name, raw_bytes=len(raw.encode("utf-8")), proxy_bytes=sent_bytes,
+                          budget=self.budget, unit="tokens" if self.token_count else "bytes",
+                          usage_percent=percent, level=level, truncated=truncated)
+            if native:
+                record["native_bytes"] = record["raw_bytes"]
             if self.token_count:
-                record.update(native_tokens=self.token_count(raw), proxy_tokens=self.token_count(text))
+                record.update(raw_tokens=self.token_count(raw), proxy_tokens=sent)
+                if native:
+                    record["native_tokens"] = record["raw_tokens"]
             with (state / "budget_metrics.jsonl").open("a", encoding="utf-8") as log:
                 log.write(json.dumps(record) + "\n")
         return ToolResult(content=text, is_error=result.is_error)
 
 
-def create_server(root, command="codegraph", budget=8192, metrics=False, tokenizer_path=None):
+def create_server(root, command="codegraph", budget=8192, metrics=False, tokenizer_path=None, high_usage=80):
     root = root.resolve()
     token_count = None
     if tokenizer_path:
@@ -97,11 +127,13 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
         cwd=str(root), env={**os.environ, "CODEGRAPH_TELEMETRY": "0", "DO_NOT_TRACK": "1"},
     )
     provider = ProxyProvider(lambda: ProxyClient(transport))
+    meter = ResponseBudget(root, cap, metrics, token_count, budget, high_usage)
     server = FastMCP(
         "CodeGraph Hybrid",
         instructions="Use CodeGraph tools for structural queries. Use trace_data_field for COBOL-to-R lineage, "
-                     "safe_blast_radius for combined structural and data impact, and suggest_test_scope for test evidence.",
-        providers=[provider], middleware=[ResponseBudget(root, cap, metrics, token_count)],
+                     "safe_blast_radius for combined structural and data impact, suggest_test_scope for test evidence, "
+                     "and token_usage for response budget usage.",
+        providers=[provider], middleware=[meter],
     )
 
     def answer(callback):
@@ -109,7 +141,7 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
             result = callback()
         except (OSError, ValueError) as error:
             result = [str(error)]
-        return ToolResult(content=cap("\n".join(result)))
+        return ToolResult(content="\n".join(result))
 
     def load_config():
         config_path = root / CONFIG
@@ -136,6 +168,11 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
             )
         return answer(query)
 
+    @server.tool
+    def token_usage() -> ToolResult:
+        """Show the latest response budget status and cumulative output of this proxy process."""
+        return ToolResult(content=cap(meter.summary()))
+
     return server
 
 
@@ -146,11 +183,15 @@ def main():
     parser.add_argument("--budget", type=int, default=8192)
     parser.add_argument("--metrics", action="store_true")
     parser.add_argument("--tokenizer", type=Path, help="Use a local tokenizer.json for the visible text budget")
+    parser.add_argument("--high-usage", type=int, default=80, metavar="PERCENT",
+                        help="Mark responses at or above this budget percentage as high (default: 80)")
     args = parser.parse_args()
     if args.budget < 128:
         parser.error("--budget must be at least 128")
+    if not 1 <= args.high_usage <= 100:
+        parser.error("--high-usage must be between 1 and 100")
     try:
-        server = create_server(args.root, args.codegraph, args.budget, args.metrics, args.tokenizer)
+        server = create_server(args.root, args.codegraph, args.budget, args.metrics, args.tokenizer, args.high_usage)
     except ImportError as error:
         if args.tokenizer is None:
             raise

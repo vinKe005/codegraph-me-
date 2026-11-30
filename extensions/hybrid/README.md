@@ -68,19 +68,21 @@ cwd = "/absolute/path/to/extensions/hybrid"
 
 Use the same command, arguments, and working directory in other stdio MCP clients. Pass `--codegraph /absolute/path/to/codegraph` if the client cannot find the CLI on its PATH.
 
-The proxy exposes the upstream CodeGraph tools and three additional tools:
+The proxy exposes the upstream CodeGraph tools and four additional tools:
 
 - `trace_data_field(campo)` follows data flow from a COBOL field, returning byte layout, boundary evidence and precision alerts. Accepts a field name, qualified name, or `copybook:qualified-name`.
 - `safe_blast_radius(simbolo)` combines upstream structural dependencies with downstream lineage, uses signatures as short context, and prioritizes alerts and branch changes relative to its merge base with main or master, plus local edits and untracked files. Set `diff_base` in the config for another base. It follows one, two or three hops for low, medium and critical risk respectively. A missing or mismatched risk snapshot uses three hops and is reported.
 - `suggest_test_scope(diff)` takes a unified Git diff and uses a greedy coverage heuristic to suggest linked tests and R scripts. It reports changed paths without linked validation.
 
-`--budget` caps visible tool text, defaulting to 8192. The default unit is UTF-8 bytes, a conservative upper bound for byte-based tokenizers. For a tokenizer-specific cap, provision the Python `tokenizers` package and pass `--tokenizer /absolute/path/to/tokenizer.json`. The tokenizer loads directly from disk. The cap excludes MCP framing and accumulated session context. Enable `--metrics` to log the same native response before and after pruning in bytes and, when configured, in tokens.
+- `token_usage()` displays whether the last MCP tool response was high (`ALTO`) or normal (`NORMAL`), how much of its budget it used, and cumulative output since the proxy started. Responses at or above 80% of their budget and all truncated responses count as high. Change the threshold with `--high-usage PERCENT`. The meter covers native and hybrid responses and excludes its own readings.
+
+`--budget` caps visible tool text, defaulting to 8192. The default unit is UTF-8 bytes, a conservative upper bound for byte-based tokenizers. For a tokenizer-specific cap, provision the Python `tokenizers` package and pass `--tokenizer /absolute/path/to/tokenizer.json`. The tokenizer loads directly from disk. The cap excludes MCP framing and accumulated session context. Enable `--metrics` to log response sizes before and after pruning, including the percentage used and the high or normal classification. Counts are in bytes unless a tokenizer is configured. The meter covers tool output only. Prompts, model completions, and provider billing are outside its scope.
 
 ## Local artifacts and validation
 
 - `lineage_graph.json` contains field, column and model edges with evidence.
 - `node_risk.parquet` contains weighted betweenness, PageRank, cross-stack fan-in/fan-out, churn and co-change metrics. Its generation ID ties it to a lineage snapshot.
 - `cochange.json` and `hotspots.png` support human review.
-- `budget_metrics.jsonl` records text sizes for native calls when metrics are enabled.
+- `budget_metrics.jsonl` records response sizes and classifications for native and hybrid calls when metrics are enabled.
 
 From this directory run `.venv/bin/python -m unittest discover -s tests -v`. Set `HYBRID_CODEGRAPH_BIN` to a built CLI to include the native MCP integration test, and put `Rscript` on PATH or set `HYBRID_RSCRIPT` to include the analytics test.
