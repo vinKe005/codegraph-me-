@@ -160,3 +160,16 @@ use `git add -N -- src/evaluation.rs` before inspecting it in the working-tree d
 For cross-crate renames, use rust-analyzer's LSP `textDocument/rename` in a client that supports
 the returned workspace edits. The move command leaves name resolution to the Rust compiler
 and your project gate.
+
+Add `--risk-report` in an initialized CodeGraph project to refresh the index and show
+incoming and outgoing structural dependencies of the selected Rust item, including
+other items in the same file. The report gives edge and neighboring-file counts and
+lists up to 12 relationships per section. With `--apply`, the script refreshes the
+index again and reports relationships lost or gained at the destination. Use
+`--codegraph /path/to/codegraph` if the executable is outside your PATH.
+
+Treat removed relationships as review targets. A re-export can legitimately change
+the shape of the graph, and a zero-edge report means the index found no connections.
+Pair the report with `--verify-tests` and the project gate when evaluating integration.
+If the post-move graph refresh or symbol lookup fails, the script reverses the patch
+and attempts to refresh the restored source.

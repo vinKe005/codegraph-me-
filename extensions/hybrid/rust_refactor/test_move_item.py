@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import sys
@@ -52,6 +53,21 @@ class MoveItemTest(unittest.TestCase):
         self.assertNotIn("fn evaluate", self.source.read_text())
         self.assertIn("/// Evaluate the input.\n#[inline]\npub(super) fn evaluate", self.destination.read_text())
         self.assertIn("    input.0 + 1\n", self.destination.read_text())
+
+    @unittest.skipUnless(os.environ.get("HYBRID_CODEGRAPH_BIN"), "CodeGraph CLI unavailable")
+    def test_native_graph_reports_neighbors_without_source(self):
+        binary = os.environ["HYBRID_CODEGRAPH_BIN"]
+        subprocess.run([binary, "init", "--yes", "--local-only", str(self.root)], cwd=self.root,
+                       check=True, capture_output=True)
+        preview = self.move("--risk-report", "--codegraph", binary)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("incoming calls: src/lib.rs :: test_evaluate", preview.stdout)
+        self.assertNotIn("input.0", preview.stdout)
+        self.assertFalse(self.destination.exists())
+        applied = self.move("--apply", "--risk-report", "--codegraph", binary)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertIn("Indexed connections removed:", applied.stdout)
+        self.assertIn("Indexed connections added:", applied.stdout)
 
     @unittest.skipUnless(shutil.which("cargo"), "Cargo unavailable")
     def test_cargo_inventory_and_failed_validation_rollback(self):

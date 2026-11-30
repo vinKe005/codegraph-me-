@@ -3,12 +3,15 @@
 import argparse
 import difflib
 import re
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
 
 from tree_sitter import Language, Parser
 import tree_sitter_rust
+
+from impact import boundary, report
 
 ITEMS = {"function_item", "struct_item", "enum_item", "type_item", "const_item",
          "static_item", "trait_item", "union_item"}
@@ -131,6 +134,14 @@ def inventory(root, cargo_args):
     return sorted(line for line in output.splitlines() if line.endswith((b": test", b": benchmark")))
 
 
+def graph_boundary(root, command, path, symbol, first=None, last=None):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from cobol_lineage.structural import read_index
+
+    run(root, command, "sync", str(root))
+    return boundary(read_index(root), path, symbol, first, last)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source")
@@ -142,6 +153,8 @@ def main():
     parser.add_argument("--dest-use", action="append", default=[], help="Explicit use declaration at destination")
     parser.add_argument("--visibility", choices=("private", "parent", "crate", "public"))
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--risk-report", action="store_true", help="Show CodeGraph integration edges")
+    parser.add_argument("--codegraph", default="codegraph", help="CodeGraph executable for --risk-report")
     parser.add_argument("--verify-tests", action="store_true")
     parser.add_argument("--cargo-arg", action="append", default=[], help="Cargo test option, e.g. --cargo-arg=--workspace")
     args = parser.parse_args()
@@ -151,6 +164,10 @@ def main():
         root = Path(run(Path.cwd(), "git", "rev-parse", "--show-toplevel").decode().strip())
         files = changes(root, args)
         patch = patch_bytes(files)
+        before_edges = None
+        if args.risk_report:
+            before_edges = graph_boundary(root, args.codegraph, args.source, args.symbol, args.first, args.last)
+            print(report(before_edges, "Indexed connections before move"))
         if args.apply:
             baseline = inventory(root, args.cargo_arg) if args.verify_tests else None
             for name, before, _ in files:
@@ -159,21 +176,29 @@ def main():
                 if current != before:
                     raise ValueError(f"{name} changed while preparing the move.")
             run(root, "git", "apply", "--whitespace=nowarn", "-", data=patch)
-            if baseline is not None:
+            try:
+                if baseline is not None and inventory(root, args.cargo_arg) != baseline:
+                    raise ValueError("Cargo test inventory changed.")
+                if before_edges is not None:
+                    after_edges = graph_boundary(root, args.codegraph, args.destination, args.symbol)
+                    print(report(before_edges - after_edges, "Indexed connections removed"))
+                    print(report(after_edges - before_edges, "Indexed connections added"))
+            except (ValueError, OSError, sqlite3.Error) as failure:
                 try:
-                    if inventory(root, args.cargo_arg) != baseline:
-                        raise ValueError("Cargo test inventory changed.")
-                except (ValueError, OSError) as failure:
+                    run(root, "git", "apply", "--reverse", "--whitespace=nowarn", "-", data=patch)
+                except (ValueError, OSError) as rollback:
+                    raise ValueError(f"{failure}\nRollback failed: {rollback}") from rollback
+                if before_edges is not None:
                     try:
-                        run(root, "git", "apply", "--reverse", "--whitespace=nowarn", "-", data=patch)
-                    except (ValueError, OSError) as rollback:
-                        raise ValueError(f"{failure}\nRollback failed: {rollback}") from rollback
-                    raise ValueError(f"{failure}\nMove reverted.") from failure
+                        run(root, args.codegraph, "sync", str(root))
+                    except (ValueError, OSError) as sync_error:
+                        raise ValueError(f"{failure}\nMove reverted. Index refresh failed: {sync_error}") from sync_error
+                raise ValueError(f"{failure}\nMove reverted.") from failure
         print(f"{'Moved' if args.apply else 'Preview'} {args.symbol}: "
               f"{args.source}:{args.first}-{args.last} -> {args.destination}")
         if args.verify_tests:
             print(f"Cargo inventory unchanged ({len(baseline)} tests and benchmarks).")
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, sqlite3.Error) as error:
         print(error, file=sys.stderr)
         return 1
     return 0
