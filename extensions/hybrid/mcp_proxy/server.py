@@ -1,14 +1,14 @@
 """Proxy the local CodeGraph MCP server and expose lineage-aware tools over stdio."""
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
 import subprocess
 from pathlib import Path
-from typing import Literal
-
-from typing_extensions import TypedDict
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from fastmcp import FastMCP
 from fastmcp.client.transports import StdioTransport
@@ -17,20 +17,58 @@ from fastmcp.server.providers.proxy import ProxyClient, ProxyProvider
 from fastmcp.tools import ToolResult
 from mcp.types import TextContent
 
-from cobol_lineage.build import OUTPUT
+from cobol_lineage.build import OUTPUT, build
 from cobol_lineage.graph import CONFIG
-from .mutation import MutationEngine
+
+from .lsp_client import LSPClient, position_to_byte_offset, workspace_edits
+from .mutation import ByteEdit, MutationEngine, source_file
 from .query import Query, changed_paths
 
 TRUNCATED = "\n[Response truncated by local budget.]"
 TEST_PATTERNS = ["test_*.py", "*_test.py", "test-*.R", "tests/*.R", "tests/testthat/*.R"]
 
 
-class EditAnchor(TypedDict):
-    node_id: str
-    line: int
-    expected: str
-    replacement: str
+def rust_rename_edits(client, root, source, node, new_name):
+    paths = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.rs"],
+                                    cwd=root)
+    versions = {}
+    for entry in paths.split(b"\0"):
+        if entry:
+            path = root / os.fsdecode(entry)
+            if path.resolve() == path and path.is_file():
+                versions[path] = hashlib.sha256(path.read_bytes()).digest()
+    if source not in versions:
+        raise ValueError("The Rust source must be visible to Git in this workspace.")
+    data = source.read_bytes()
+    if hashlib.sha256(data).digest() != versions[source]:
+        raise ValueError("Rust source changed while taking the rename snapshot.")
+    if hashlib.sha256(data).hexdigest() != node.get("source_hash"):
+        raise ValueError("Rust declaration is stale. Sync CodeGraph before renaming.")
+
+    result, encoding = client.rename(source, node, new_name, data)
+    changes = []
+    for uri, edits in workspace_edits(result or {}).items():
+        parsed = urlsplit(uri)
+        if parsed.scheme != "file" or parsed.netloc not in {"", "localhost"} or parsed.query or parsed.fragment:
+            raise ValueError(f"Unsupported Rust edit URI: {uri}")
+        path = Path(url2pathname(parsed.path))
+        if path not in versions or path.resolve() != path:
+            raise ValueError(f"Rust rename would edit a file outside the workspace snapshot: {path}")
+        before = path.read_bytes()
+        if hashlib.sha256(before).digest() != versions[path]:
+            raise ValueError(f"Rust source changed while planning the rename: {path.relative_to(root)}")
+        for edit in edits:
+            start = position_to_byte_offset(path, **edit["range"]["start"], encoding=encoding, snapshot=before)
+            end = position_to_byte_offset(path, **edit["range"]["end"], encoding=encoding, snapshot=before)
+            if end < start:
+                raise ValueError("Invalid rust-analyzer edit range.")
+            replacement = edit["newText"]
+            if b"\r\n" in before:
+                replacement = replacement.replace("\r\n", "\n").replace("\n", "\r\n")
+            changes.append(ByteEdit(path.relative_to(root).as_posix(), start, end, replacement.encode()))
+    if not any(root / edit.file_path == source for edit in changes):
+        raise ValueError("rust-analyzer did not edit the selected declaration.")
+    return changes, versions
 
 
 def bounded(text, budget):
@@ -197,18 +235,20 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
             subprocess.run([command, "sync", str(root)], cwd=root, check=True, capture_output=True,
                            env={**os.environ, "CODEGRAPH_TELEMETRY": "0", "DO_NOT_TRACK": "1"})
 
+            build(root, analytics=(root / OUTPUT / "node_risk.parquet").is_file())
+
         engine = MutationEngine(root, sync)
 
         @server.tool
         def graph_mutation_targets(symbol: str) -> ToolResult:
-            """Find exact source node IDs and downstream lineage anchors for a mutation."""
+            """Find source-backed Rust declarations for semantic rename."""
             def query():
                 graph = Query(root, structure=True)
                 roots = graph.resolve(symbol)
                 targets, _ = graph.walk(roots, graph.outgoing)
                 return [f"{identity} | {graph.description(identity)}"
                         for identity in sorted(targets, key=lambda node: (node not in roots, node))
-                        if graph.nodes[identity].get("path")] or ["No source-backed nodes found."]
+                        if graph.nodes[identity].get("language") == "rust" and graph.nodes[identity].get("path")] or ["No source-backed nodes found."]
             return answer(query)
 
         def reviewed_preview(callback):
@@ -221,63 +261,37 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
             return answer(preview)
 
         @server.tool
-        def graph_preview_mutation(
-            operation: Literal["rename", "alter_type", "add_field", "patch_logic"],
-            node_id: str,
-            value: str = "",
-            anchors: list[EditAnchor] | None = None,
-            position: str | None = None,
-        ) -> ToolResult:
-            """Validate an edit and return its transaction ID, risk and source diff."""
-            return reviewed_preview(lambda: engine.preview(operation, node_id, value, anchors or (), position))
+        def graph_rename_symbol(node_id: str, new_name: str) -> ToolResult:
+            """Preview a semantic Rust workspace rename for an indexed declaration."""
+            def preview():
+                graph = Query(root, structure=True)
+                node = graph.nodes.get(node_id)
+                if not node or node.get("language") != "rust" or not node.get("path"):
+                    raise ValueError("Select an indexed Rust declaration to rename.")
+                source = source_file(root, node["path"])
+                client = LSPClient(os.environ.get("HYBRID_RUST_ANALYZER", "rust-analyzer"), root)
+                edits, versions = rust_rename_edits(client, root, source, node, new_name)
+                affected, _ = graph.walk([node_id], graph.impact, depth=3)
+                scores = [graph.risk[n]["score"] for n in affected if n in graph.risk]
+                risk = f"R risk {max(scores):.3f}" if scores else "R risk unavailable"
+                tx_id = engine.create_transaction(edits, expected_hashes=versions)
+                return f"Transaction {tx_id} | {risk} | {len(affected)} impacted nodes\n{engine.diff(tx_id)}"
+            return reviewed_preview(preview)
 
-        @server.tool
-        def graph_rename_symbol(
-            node_id: str, new_name: str, anchors: list[EditAnchor] | None = None, propagate: bool = True
-        ) -> ToolResult:
-            """Preview a COBOL lineage rename or a semantic Rust workspace rename."""
-            return reviewed_preview(lambda: engine.preview("rename", node_id, new_name, anchors or (),
-                                                           propagate=propagate))
-
-        @server.tool
-        def graph_alter_field_type(
-            field_id: str, new_pic: str, anchors: list[EditAnchor] | None = None
-        ) -> ToolResult:
-            """Preview a COBOL PIC change with optional downstream type or cast edits."""
-            return reviewed_preview(lambda: engine.preview("alter_type", field_id, new_pic, anchors or ()))
-
-        @server.tool
-        def graph_add_field(parent_record_id: str, name: str, picture: str) -> ToolResult:
-            """Preview inserting an elementary field as the first child of a copybook group."""
-            return reviewed_preview(lambda: engine.preview("add_field", parent_record_id,
-                                                           f"{name} {picture}", position="first"))
-
-        @server.tool
-        def graph_patch_node_logic(node_id: str, anchors: list[EditAnchor]) -> ToolResult:
-            """Preview exact edits inside an indexed Python node."""
-            return reviewed_preview(lambda: engine.preview("patch_logic", node_id, "", anchors))
-
-        @server.tool
-        def graph_extract_node(node_id: str, line: int, new_func_name: str) -> ToolResult:
-            """Preview extracting a simple Python return expression into a local helper."""
-            return reviewed_preview(lambda: engine.extract(node_id, line, new_func_name))
-
-        @server.tool
-        def graph_disconnect_edge(source_id: str, target_id: str, fallback_value: str) -> ToolResult:
-            """Preview replacing one indexed direct Python call with a fallback expression."""
-            return reviewed_preview(lambda: engine.disconnect(source_id, target_id, fallback_value))
+        def writable_target(path):
+            return path.suffix == ".rs"
 
         @server.tool
         def graph_commit_transaction(tx_id: str, approved: bool = False) -> ToolResult:
             """Apply a reviewed preview, check source versions, and refresh the local graphs."""
             if not approved:
                 return ToolResult(content="Review the preview and explicitly approve the transaction to apply it.")
-            return answer(lambda: [engine.change(tx_id)])
+            return answer(lambda: [engine.change(tx_id, allow_path=writable_target)])
 
         @server.tool
         def graph_rollback(tx_id: str) -> ToolResult:
             """Restore a transaction's original files after checking for conflicting edits."""
-            return answer(lambda: [engine.change(tx_id, rollback=True)])
+            return answer(lambda: [engine.change(tx_id, rollback=True, allow_path=writable_target)])
 
     return server
 

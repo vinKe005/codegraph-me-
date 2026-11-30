@@ -103,27 +103,9 @@ background writers for that checkout idle during mutations.
 4. Use `graph_rollback(tx_id)` to restore the previous files and refresh the graph. Rollback refuses
    to overwrite subsequent edits.
 
-| Tool | Supported edits |
-| --- | --- |
-| `graph_rename_symbol(node_id, new_name, anchors, propagate=True)` | Rename a COPYBOOK data name, sibling REDEFINES, and matching downstream Python and R syntax nodes, or request a semantic Rust rename. Matching contract columns and critical-field paths follow the rename. Set `propagate=False` for explicit anchors only. |
-| `graph_alter_field_type(field_id, new_pic, anchors)` | Replace a single-line COBOL PIC and recalculate layout. Supply consumer type changes or casts through `anchors`. |
-| `graph_add_field(parent_record_id, name, picture)` | Insert an elementary field as the first child of a COPYBOOK group. |
-| `graph_patch_node_logic(node_id, anchors)` | Apply exact source replacements within a Python node. |
-| `graph_extract_node(node_id, line, new_func_name)` | Extract one simple Python return expression into a local helper. |
-| `graph_disconnect_edge(source_id, target_id, fallback_value)` | Replace one indexed direct, single-line Python call with a supplied expression. |
-| `graph_preview_mutation(operation, node_id, value, anchors, position)` | Generic entry point for `rename`, `alter_type`, `add_field` and `patch_logic`. |
-
-An anchor has `node_id`, `line`, `expected` and `replacement`. A single preview can include
-Python and R anchors on downstream lineage nodes. Each anchor must match a unique complete
-syntax node starting on the given line and ending within the indexed span. Supply the complete
-quoted literal to change a string. Python uses LibCST byte spans on UTF-8 source. R uses local
-`Rscript` parse data and converts source columns to UTF-8 byte offsets. The patch checks the
-original bytes and keeps surrounding formatting intact. Both languages also receive a syntax
-check after editing.
-
-The COBOL writer finds clause operands as tokens and preserves columns 1–7 and the
-identification area from column 73. An edit that requires crossing column 72 is rejected.
-Continuation generation requires dialect-specific validation.
+The writable MCP tool is `graph_rename_symbol(node_id, new_name)`. It resolves
+the declaration using LSP document symbols and journals the byte edits proposed by
+rust-analyzer. COBOL, Python and R contribute read-only lineage and risk analysis.
 
 The journal in `.codegraph/hybrid/mutations.db` contains before/after source snapshots and stays
 on disk for rollback. Transactions coordinate through a local SQLite lock and use per-file atomic
@@ -168,8 +150,7 @@ For a Rust rename, use `graph_mutation_targets` to find the declaration and pass
 requests LSP `textDocument/rename`. Install Cargo and rust-analyzer, or set
 `HYBRID_RUST_ANALYZER` to the analyzer executable. The returned edits to existing workspace
 Rust files are staged for the standard preview, commit, and rollback workflow. Rust renames
-are semantic across the Cargo workspace and use no manual anchors. The `propagate` option
-controls COBOL lineage renames. LSP file operations, such as renaming a module file, are
+are semantic across the Cargo workspace and use no manual anchors. LSP file operations, such as renaming a module file, are
 rejected. The move command leaves name resolution to the Rust compiler and your project gate.
 
 Add `--risk-report` in an initialized CodeGraph project to refresh the index and show
