@@ -3,7 +3,12 @@
 import argparse
 import json
 import os
+import sqlite3
+import subprocess
 from pathlib import Path
+from typing import Literal
+
+from typing_extensions import TypedDict
 
 from fastmcp import FastMCP
 from fastmcp.client.transports import StdioTransport
@@ -14,10 +19,18 @@ from mcp.types import TextContent
 
 from cobol_lineage.build import OUTPUT
 from cobol_lineage.graph import CONFIG
+from .mutation import MutationEngine
 from .query import Query, changed_paths
 
 TRUNCATED = "\n[Response truncated by local budget.]"
 TEST_PATTERNS = ["test_*.py", "*_test.py", "test-*.R", "tests/*.R", "tests/testthat/*.R"]
+
+
+class EditAnchor(TypedDict):
+    node_id: str
+    line: int
+    expected: str
+    replacement: str
 
 
 def bounded(text, budget):
@@ -91,13 +104,16 @@ class ResponseBudget(Middleware):
         if self.metrics:
             state = self.root / OUTPUT
             state.mkdir(parents=True, exist_ok=True)
-            record = dict(tool=message.name, raw_bytes=len(raw.encode("utf-8")), proxy_bytes=sent_bytes,
+            arguments = json.dumps(message.arguments or {}, ensure_ascii=False, separators=(",", ":"))
+            record = dict(tool=message.name, argument_bytes=len(arguments.encode("utf-8")),
+                          raw_bytes=len(raw.encode("utf-8")), proxy_bytes=sent_bytes,
                           budget=self.budget, unit="tokens" if self.token_count else "bytes",
                           usage_percent=percent, level=level, truncated=truncated)
             if native:
                 record["native_bytes"] = record["raw_bytes"]
             if self.token_count:
-                record.update(raw_tokens=self.token_count(raw), proxy_tokens=sent)
+                record.update(argument_tokens=self.token_count(arguments), raw_tokens=self.token_count(raw),
+                              proxy_tokens=sent)
                 if native:
                     record["native_tokens"] = record["raw_tokens"]
             with (state / "budget_metrics.jsonl").open("a", encoding="utf-8") as log:
@@ -105,7 +121,8 @@ class ResponseBudget(Middleware):
         return ToolResult(content=text, is_error=result.is_error)
 
 
-def create_server(root, command="codegraph", budget=8192, metrics=False, tokenizer_path=None, high_usage=80):
+def create_server(root, command="codegraph", budget=8192, metrics=False, tokenizer_path=None, high_usage=80,
+                  enable_mutations=False):
     root = root.resolve()
     token_count = None
     if tokenizer_path:
@@ -123,7 +140,8 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
             return bounded_tokens(text, budget, token_count)
         return bounded(text, budget)
     transport = StdioTransport(
-        command, ["serve", "--mcp", "--path", str(root), "--no-telemetry"],
+        command, ["serve", "--mcp", "--path", str(root), "--no-telemetry"]
+        + (["--no-watch"] if enable_mutations else []),
         cwd=str(root), env={**os.environ, "CODEGRAPH_TELEMETRY": "0", "DO_NOT_TRACK": "1"},
     )
     provider = ProxyProvider(lambda: ProxyClient(transport))
@@ -139,8 +157,9 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
     def answer(callback):
         try:
             result = callback()
-        except (OSError, ValueError) as error:
-            result = [str(error)]
+        except (OSError, ValueError, SyntaxError, sqlite3.Error, subprocess.SubprocessError) as error:
+            stderr = getattr(error, "stderr", None)
+            result = [stderr.decode(errors="replace").strip() if stderr else str(error)]
         return ToolResult(content="\n".join(result))
 
     def load_config():
@@ -173,6 +192,89 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
         """Show the latest response budget status and cumulative output of this proxy process."""
         return ToolResult(content=cap(meter.summary()))
 
+    if enable_mutations:
+        def sync():
+            subprocess.run([command, "sync", str(root)], cwd=root, check=True, capture_output=True,
+                           env={**os.environ, "CODEGRAPH_TELEMETRY": "0", "DO_NOT_TRACK": "1"})
+
+        engine = MutationEngine(root, sync)
+
+        @server.tool
+        def graph_mutation_targets(symbol: str) -> ToolResult:
+            """Find exact source node IDs and downstream lineage anchors for a mutation."""
+            def query():
+                graph = Query(root, structure=True)
+                roots = graph.resolve(symbol)
+                targets, _ = graph.walk(roots, graph.outgoing)
+                return [f"{identity} | {graph.description(identity)}"
+                        for identity in sorted(targets, key=lambda node: (node not in roots, node))
+                        if graph.nodes[identity].get("path")] or ["No source-backed nodes found."]
+            return answer(query)
+
+        def reviewed_preview(callback):
+            def preview():
+                result = callback()
+                if cap(result) != result:
+                    return ["Preview exceeds the response budget. Increase --budget or request a smaller mutation."]
+                return [result]
+            return answer(preview)
+
+        @server.tool
+        def graph_preview_mutation(
+            operation: Literal["rename", "alter_type", "add_field", "patch_logic"],
+            node_id: str,
+            value: str = "",
+            anchors: list[EditAnchor] | None = None,
+            position: str | None = None,
+        ) -> ToolResult:
+            """Validate an edit and return its transaction ID, risk and source diff."""
+            return reviewed_preview(lambda: engine.preview(operation, node_id, value, anchors or (), position))
+
+        @server.tool
+        def graph_rename_symbol(node_id: str, new_name: str, anchors: list[EditAnchor] | None = None) -> ToolResult:
+            """Preview renaming a copybook symbol with explicit downstream edits."""
+            return reviewed_preview(lambda: engine.preview("rename", node_id, new_name, anchors or ()))
+
+        @server.tool
+        def graph_alter_field_type(
+            field_id: str, new_pic: str, anchors: list[EditAnchor] | None = None
+        ) -> ToolResult:
+            """Preview a COBOL PIC change with optional downstream type or cast edits."""
+            return reviewed_preview(lambda: engine.preview("alter_type", field_id, new_pic, anchors or ()))
+
+        @server.tool
+        def graph_add_field(parent_record_id: str, name: str, picture: str) -> ToolResult:
+            """Preview inserting an elementary field as the first child of a copybook group."""
+            return reviewed_preview(lambda: engine.preview("add_field", parent_record_id,
+                                                           f"{name} {picture}", position="first"))
+
+        @server.tool
+        def graph_patch_node_logic(node_id: str, anchors: list[EditAnchor]) -> ToolResult:
+            """Preview exact edits inside an indexed Python node."""
+            return reviewed_preview(lambda: engine.preview("patch_logic", node_id, "", anchors))
+
+        @server.tool
+        def graph_extract_node(node_id: str, line: int, new_func_name: str) -> ToolResult:
+            """Preview extracting a simple Python return expression into a local helper."""
+            return reviewed_preview(lambda: engine.extract(node_id, line, new_func_name))
+
+        @server.tool
+        def graph_disconnect_edge(source_id: str, target_id: str, fallback_value: str) -> ToolResult:
+            """Preview replacing one indexed direct Python call with a fallback expression."""
+            return reviewed_preview(lambda: engine.disconnect(source_id, target_id, fallback_value))
+
+        @server.tool
+        def graph_commit_transaction(tx_id: str, approved: bool = False) -> ToolResult:
+            """Apply a reviewed preview, check source versions, and refresh the local graphs."""
+            if not approved:
+                return ToolResult(content="Review the preview and explicitly approve the transaction to apply it.")
+            return answer(lambda: [engine.change(tx_id)])
+
+        @server.tool
+        def graph_rollback(tx_id: str) -> ToolResult:
+            """Restore a transaction's original files after checking for conflicting edits."""
+            return answer(lambda: [engine.change(tx_id, rollback=True)])
+
     return server
 
 
@@ -185,13 +287,15 @@ def main():
     parser.add_argument("--tokenizer", type=Path, help="Use a local tokenizer.json for the visible text budget")
     parser.add_argument("--high-usage", type=int, default=80, metavar="PERCENT",
                         help="Mark responses at or above this budget percentage as high (default: 80)")
+    parser.add_argument("--enable-mutations", action="store_true", help="Expose local source mutation tools")
     args = parser.parse_args()
     if args.budget < 128:
         parser.error("--budget must be at least 128")
     if not 1 <= args.high_usage <= 100:
         parser.error("--high-usage must be between 1 and 100")
     try:
-        server = create_server(args.root, args.codegraph, args.budget, args.metrics, args.tokenizer, args.high_usage)
+        server = create_server(args.root, args.codegraph, args.budget, args.metrics, args.tokenizer, args.high_usage,
+                               args.enable_mutations)
     except ImportError as error:
         if args.tokenizer is None:
             raise

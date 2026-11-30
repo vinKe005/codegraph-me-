@@ -10,6 +10,7 @@ from pathlib import Path
 
 from cobol_lineage.build import OUTPUT, build
 from cobol_lineage.layout import layout
+from mcp_proxy.mutation import MutationEngine
 from mcp_proxy.query import Query, changed_paths
 from mcp_proxy.server import bounded, bounded_tokens, create_server
 
@@ -187,6 +188,124 @@ fit <- lm(value ~ 1, data = model_data)
         self.assertEqual(records[0]["level"], "NORMAL")
         self.assertEqual(records[-1]["level"], "ALTO")
         self.assertIn("native_bytes", records[1])
+
+    def test_mutation_mcp_preview_approval_and_rollback(self):
+        from fastmcp import Client
+
+        binary = os.environ.get("HYBRID_CODEGRAPH_BIN")
+        if not binary:
+            self.skipTest("Set HYBRID_CODEGRAPH_BIN to a built CodeGraph CLI")
+        shutil.rmtree(self.root / ".codegraph")
+        subprocess.run([binary, "init", "--yes", "--local-only", str(self.root)], check=True,
+                       capture_output=True, env={**os.environ, "CODEGRAPH_TELEMETRY": "0"})
+        build(self.root)
+        source = self.root / "sales.cpy"
+
+        async def run():
+            async with Client(create_server(self.root, binary, enable_mutations=True)) as client:
+                targets = await client.call_tool("graph_mutation_targets", {"symbol": "sales.cpy:SALES.AMOUNT"})
+                target = targets.content[0].text.split()[0]
+                preview = await client.call_tool("graph_alter_field_type", {
+                    "field_id": target, "new_pic": "S9(6)V99",
+                })
+                self.assertIn("Transaction", preview.content[0].text)
+                tx_id = preview.content[0].text.split()[1]
+                response = await client.call_tool("graph_commit_transaction", {"tx_id": tx_id})
+                self.assertIn("explicitly approve", response.content[0].text)
+                self.assertEqual(source.read_text(), COPYBOOK)
+                response = await client.call_tool("graph_commit_transaction", {"tx_id": tx_id, "approved": True})
+                self.assertIn("applied and graph refreshed", response.content[0].text)
+                self.assertIn("S9(6)V99", source.read_text())
+                response = await client.call_tool("graph_rollback", {"tx_id": tx_id})
+                self.assertIn("reverted and graph refreshed", response.content[0].text)
+                self.assertEqual(source.read_text(), COPYBOOK)
+        asyncio.run(run())
+
+    def test_schema_transaction_and_rollback(self):
+        build(self.root)
+        graph = Query(self.root, structure=True)
+        target, = graph.resolve("sales.cpy:SALES.AMOUNT", field=True)
+        engine = MutationEngine(self.root, lambda: None)
+        diff = engine.preview("alter_type", target, "S9(6)V99")
+        tx_id = diff.split()[1]
+        source = self.root / "sales.cpy"
+        self.assertEqual(source.read_text(), COPYBOOK)
+        engine.change(tx_id)
+        self.assertIn("S9(6)V99", source.read_text())
+        engine.change(tx_id, rollback=True)
+        self.assertEqual(source.read_text(), COPYBOOK)
+
+        tx_id = engine.preview("alter_type", target, "S9(6)V99").split()[1]
+        source.write_text(COPYBOOK + "      * external edit\n")
+        with self.assertRaisesRegex(ValueError, "Source changed"):
+            engine.change(tx_id)
+        self.assertIn("external edit", source.read_text())
+
+    def test_add_field_and_python_rewriters(self):
+        self.write("logic.py", "def callee():\n    return 5\n"
+                               "def caller():\n    return callee()\n"
+                               "def arithmetic(a):\n    return a + 2  # keep\n")
+        with sqlite3.connect(self.root / ".codegraph/codegraph.db") as db:
+            db.executemany("""INSERT INTO nodes
+                (id, kind, name, qualified_name, file_path, language, start_line, end_line,
+                 start_column, end_column, updated_at)
+                VALUES (?, 'function', ?, ?, 'logic.py', 'python', ?, ?, 0, 1, 0)""", [
+                ("callee", "callee", "callee", 1, 2), ("caller", "caller", "caller", 3, 4),
+                ("arithmetic", "arithmetic", "arithmetic", 5, 6),
+            ])
+            db.execute("INSERT INTO edges(source, target, kind, line) VALUES ('caller', 'callee', 'calls', 4)")
+        build(self.root)
+        engine = MutationEngine(self.root, lambda: None)
+        record, = Query(self.root).resolve("sales.cpy:SALES")
+        tx_id = engine.preview("add_field", record, "REGION X(2)", position="first").split()[1]
+        engine.change(tx_id)
+        self.assertIn("05 REGION PIC X(2).", (self.root / "sales.cpy").read_text())
+        tx_id = engine.disconnect("caller", "callee", "0").split()[1]
+        engine.change(tx_id)
+        self.assertIn("return (0)", (self.root / "logic.py").read_text())
+        tx_id = engine.extract("arithmetic", 6, "calculate").split()[1]
+        engine.change(tx_id)
+        self.assertIn("return calculate()  # keep", (self.root / "logic.py").read_text())
+
+    def test_failed_sync_restores_code(self):
+        build(self.root)
+        target, = Query(self.root).resolve("sales.cpy:SALES.AMOUNT", field=True)
+
+        def failed_sync():
+            raise ValueError("Sync failed")
+
+        engine = MutationEngine(self.root, failed_sync)
+        tx_id = engine.preview("alter_type", target, "S9(6)V99").split()[1]
+        with self.assertRaisesRegex(ValueError, "Source restored"):
+            engine.change(tx_id)
+        self.assertEqual((self.root / "sales.cpy").read_text(), COPYBOOK)
+
+    @unittest.skipUnless(shutil.which("Rscript"), "Rscript unavailable")
+    def test_transaction_can_rename_across_lineage(self):
+        build(self.root)
+        graph = Query(self.root, structure=True)
+        target, = graph.resolve("sales.cpy:SALES.AMOUNT", field=True)
+        downstream, _ = graph.walk([target], graph.outgoing)
+        anchors = []
+        for path, line, name, expected, replacement in [
+            ("etl.py", 3, "AMOUNT", '"AMOUNT"', '"TOTAL"'),
+            ("etl.py", 4, "value", '"AMOUNT"', '"TOTAL"'),
+            ("model.R", 3, "amount", "amount ~ CATEGORY", "amount ~ CATEGORY + 1"),
+        ]:
+            identity, = (identity for identity in downstream if graph.nodes[identity]["name"] == name
+                         and graph.nodes[identity].get("path") == path and graph.nodes[identity].get("line") == line)
+            anchors.append(dict(node_id=identity, line=line, expected=expected, replacement=replacement))
+        engine = MutationEngine(self.root, lambda: None)
+        tx_id = engine.preview("rename", target, "TOTAL", anchors).split()[1]
+        engine.change(tx_id)
+        self.assertIn("REDEFINES TOTAL", (self.root / "sales.cpy").read_text())
+        self.assertIn('df["TOTAL"]', (self.root / "etl.py").read_text())
+        self.assertIn("CATEGORY + 1", (self.root / "model.R").read_text())
+        config = json.loads((self.root / "codegraph-hybrid.json").read_text())
+        self.assertEqual(config["critical_fields"], ["sales.cpy:SALES.TOTAL"])
+        self.assertIn("model_variable", "\n".join(Query(self.root).trace("TOTAL")))
+        engine.change(tx_id, rollback=True)
+        self.assertEqual((self.root / "model.R").read_text(), R)
 
     def test_unicode_budget(self):
         text = bounded("Crítico " * 100, 129)

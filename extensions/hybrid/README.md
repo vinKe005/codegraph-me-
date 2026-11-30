@@ -86,3 +86,46 @@ The proxy exposes the upstream CodeGraph tools and four additional tools:
 - `budget_metrics.jsonl` records response sizes and classifications for native and hybrid calls when metrics are enabled.
 
 From this directory run `.venv/bin/python -m unittest discover -s tests -v`. Set `HYBRID_CODEGRAPH_BIN` to a built CLI to include the native MCP integration test, and put `Rscript` on PATH or set `HYBRID_RSCRIPT` to include the analytics test.
+
+## Preview and apply graph mutations
+
+Add `--enable-mutations` to the proxy arguments for a writable local project. This starts
+the proxy's native CodeGraph server with `--no-watch`. Use explicit sync and keep separate
+background writers for that checkout idle during mutations.
+
+1. Call `graph_mutation_targets(symbol)` to get exact IDs and source locations.
+2. Call a mutation tool to prepare a transaction. The response includes the transaction ID,
+   a unified diff and the highest available R score in the current three-hop impact neighborhood.
+   Preview uses the current indexed graph. It requires a response budget large enough for the full diff.
+3. Review the diff and call `graph_commit_transaction(tx_id, approved=True)`. All mutations require
+   explicit approval, including scores above 0.75. The tool checks source snapshots before writing,
+   runs CodeGraph sync and rebuilds lineage. Existing risk artifacts trigger an analytics rebuild.
+4. Use `graph_rollback(tx_id)` to restore the previous files and refresh the graph. Rollback refuses
+   to overwrite subsequent edits.
+
+| Tool | Supported edits |
+| --- | --- |
+| `graph_rename_symbol(node_id, new_name, anchors)` | A COPYBOOK data name, matching single-line sibling REDEFINES, and qualified names in configured contracts and critical fields. Provide explicit downstream edits through `anchors`. |
+| `graph_alter_field_type(field_id, new_pic, anchors)` | Replace a single-line COBOL PIC and recalculate layout. Supply consumer type changes or casts through `anchors`. |
+| `graph_add_field(parent_record_id, name, picture)` | Insert an elementary field as the first child of a COPYBOOK group. |
+| `graph_patch_node_logic(node_id, anchors)` | Apply exact source replacements within a Python node. |
+| `graph_extract_node(node_id, line, new_func_name)` | Extract one simple Python return expression into a local helper. |
+| `graph_disconnect_edge(source_id, target_id, fallback_value)` | Replace one indexed direct, single-line Python call with a supplied expression. |
+| `graph_preview_mutation(operation, node_id, value, anchors, position)` | Generic entry point for `rename`, `alter_type`, `add_field` and `patch_logic`. |
+
+An anchor has `node_id`, `line`, `expected` and `replacement`. A single preview can include
+Python and R anchors on downstream lineage nodes. Each anchor must match exactly once on the
+specified line in the node's indexed span. The edits preserve other source bytes. The COBOL
+writer keeps fixed-format edits within column 72 and checks supported layouts. Python uses
+`ast.parse` and R uses local `Rscript` to parse candidate files before application.
+
+The journal in `.codegraph/hybrid/mutations.db` contains before/after source snapshots and stays
+on disk for rollback. Transactions coordinate through a local SQLite lock and use per-file atomic
+replacement. After an interruption during application, use rollback with the original transaction
+ID. External editors and independent watchers do not participate in this lock.
+
+Downstream propagation uses explicit anchors. General semantic refactoring, COBOL procedure
+rewrites, automatic cast/filler insertion, and GnuCOBOL/Ruff/mypy/lintr quality gates are beyond
+the current implementation. Run the affected project tests before merging. The token meter
+covers mutation tool responses. `--metrics` also records serialized tool argument sizes for comparison runs. The proposed
+70–85% end-to-end reduction remains unmeasured.
