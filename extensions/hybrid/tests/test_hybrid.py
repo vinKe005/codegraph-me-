@@ -11,7 +11,7 @@ from pathlib import Path
 from cobol_lineage.build import OUTPUT, build
 from cobol_lineage.layout import layout
 from mcp_proxy.query import Query, changed_paths
-from mcp_proxy.server import bounded, create_server
+from mcp_proxy.server import bounded, bounded_tokens, create_server
 
 COPYBOOK = """       01 SALES.
           05 AMOUNT PIC S9(5)V99 COMP-3.
@@ -179,3 +179,23 @@ fit <- lm(value ~ 1, data = model_data)
         text = bounded("Crítico " * 100, 129)
         self.assertLessEqual(len(text.encode()), 129)
         self.assertIn("truncated", text)
+
+    def test_local_tokenizer_budget(self):
+        try:
+            from tokenizers import Tokenizer
+            from tokenizers.models import WordLevel
+            from tokenizers.pre_tokenizers import Whitespace
+        except ImportError:
+            self.skipTest("Optional tokenizers package unavailable")
+
+        tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "amount": 1}, unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = Whitespace()
+
+        def count(text):
+            return len(tokenizer.encode(text, add_special_tokens=False).ids)
+
+        raw = "amount " * 100
+        response = bounded_tokens(raw, 13, count)
+        self.assertLessEqual(count(response), 13)
+        self.assertIn("truncated", response)
+        self.assertLess(len(response.encode()), len(raw.encode()))

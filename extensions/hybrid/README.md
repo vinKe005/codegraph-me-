@@ -74,7 +74,7 @@ The proxy exposes the upstream CodeGraph tools and three additional tools:
 - `safe_blast_radius(simbolo)` combines upstream structural dependencies with downstream lineage, uses signatures as short context, and prioritizes alerts and branch changes relative to its merge base with main or master, plus local edits and untracked files. Set `diff_base` in the config for another base. It follows one, two or three hops for low, medium and critical risk respectively. A missing or mismatched risk snapshot uses three hops and is reported.
 - `suggest_test_scope(diff)` takes a unified Git diff and uses a greedy coverage heuristic to suggest linked tests and R scripts. It reports changed paths without linked validation.
 
-`--budget` caps visible tool text in UTF-8 bytes, defaulting to 8192. This provides a conservative text-token budget for byte-based tokenizers. It excludes MCP framing and measures neither model-specific tokens nor accumulated session context. Enable `--metrics` to write per-call upstream and proxy text sizes to a local JSONL file. This isolates proxy-side savings for the same native response.
+`--budget` caps visible tool text, defaulting to 8192. The default unit is UTF-8 bytes, a conservative upper bound for byte-based tokenizers. For a tokenizer-specific cap, provision the Python `tokenizers` package and pass `--tokenizer /absolute/path/to/tokenizer.json`. The tokenizer loads directly from disk. The cap excludes MCP framing and accumulated session context. Enable `--metrics` to log the same native response before and after pruning in bytes and, when configured, in tokens.
 
 ## Local artifacts and validation
 
