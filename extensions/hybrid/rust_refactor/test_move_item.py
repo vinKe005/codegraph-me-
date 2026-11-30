@@ -54,6 +54,31 @@ class MoveItemTest(unittest.TestCase):
         self.assertIn("/// Evaluate the input.\n#[inline]\npub(super) fn evaluate", self.destination.read_text())
         self.assertIn("    input.0 + 1\n", self.destination.read_text())
 
+    def test_move_and_edit_additional_languages(self):
+        fixtures = {
+            "c": ("int count(void) { return 2; }\n", "count", "return 2", "return 3"),
+            "js": ("export function count() { return 2; }\n", "count", "return 2", "return 3"),
+            "html": ('<div id="count">2</div>\n', "#count", ">2<", ">3<"),
+            "css": (".count { margin: 2px; }\n", ".count", "2px", "3px"),
+        }
+        if shutil.which("as"):
+            fixtures["s"] = (".globl count\n.type count, @function\ncount:\n"
+                             "    mov $2, %eax\n    ret\n.size count, .-count\n",
+                             "count", "$2", "$3")
+        for suffix, (code, symbol, old, new) in fixtures.items():
+            with self.subTest(language=suffix):
+                source = f"src/original.{suffix}"
+                target = f"src/moved.{suffix}"
+                (self.root / source).write_text(code)
+                command = [sys.executable, str(SCRIPT), source, "1", str(len(code.splitlines())), symbol]
+                edit = subprocess.run([*command, source, "--replace", old, new, "--apply"],
+                                      cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(edit.returncode, 0, edit.stderr)
+                move = subprocess.run([*command, target, "--apply"], cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(move.returncode, 0, move.stderr)
+                self.assertIn(code.replace(old, new), (self.root / target).read_text())
+                self.assertEqual((self.root / source).read_text(), "")
+
     @unittest.skipUnless(os.environ.get("HYBRID_CODEGRAPH_BIN"), "CodeGraph CLI unavailable")
     def test_native_graph_reports_neighbors_without_source(self):
         binary = os.environ["HYBRID_CODEGRAPH_BIN"]

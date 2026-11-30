@@ -1,4 +1,4 @@
-"""Move a Rust module item using the inclusive line range reported by CodeGraph."""
+"""Move a source block using the inclusive line range reported by CodeGraph."""
 
 import argparse
 import difflib
@@ -8,10 +8,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from tree_sitter import Language, Parser
-import tree_sitter_rust
 
 from impact import boundary, report
+from other_languages import LANGUAGES, assembly_bounds, check_assembly, find_item, make_parser
 
 ITEMS = {"function_item", "struct_item", "enum_item", "type_item", "const_item",
          "static_item", "trait_item", "union_item"}
@@ -24,12 +23,12 @@ def run(root, *command, data=None):
     return result.stdout
 
 
-def rust_path(root, value):
+def source_path(root, value):
     path = root / value
     if (Path(value).is_absolute() or path.resolve() != path or not path.is_relative_to(root)
-            or path.suffix != ".rs" or not re.fullmatch(r"[A-Za-z0-9_./-]+", value)
+            or path.suffix not in LANGUAGES or not re.fullmatch(r"[A-Za-z0-9_./-]+", value)
             or ".." in Path(value).parts or ".git" in Path(value).parts):
-        raise ValueError("Use project-relative Rust paths with no symlinks or parent traversal.")
+        raise ValueError("Use project-relative supported source paths with no symlinks or parent traversal.")
     if not path.parent.is_dir():
         raise ValueError(f"Directory does not exist: {path.parent}")
     return path
@@ -38,7 +37,7 @@ def rust_path(root, value):
 def parse(parser, value, path):
     tree = parser.parse(value)
     if tree.root_node.has_error:
-        raise ValueError(f"Rust syntax check failed for {path}.")
+        raise ValueError(f"Syntax check failed for {path}.")
     return tree.root_node
 
 
@@ -76,7 +75,9 @@ def statements(parser, additions, newline, allowed):
     combined = newline.join(item.encode() for item in additions)
     if not combined:
         return b""
-    nodes = parse(parser, combined, "added declarations").named_children
+    if not allowed:
+        raise ValueError("This language does not support adding import declarations.")
+    nodes = parse(parser, combined + newline, "added declarations").named_children
     if not nodes or any(node.type not in allowed for node in nodes):
         raise ValueError("Supply explicit use declarations or an external module declaration.")
     if any(node.type == "mod_item" and node.child_by_field_name("body") for node in nodes):
@@ -85,17 +86,29 @@ def statements(parser, additions, newline, allowed):
 
 
 def changes(root, args):
-    source_path = rust_path(root, args.source)
-    dest_path = rust_path(root, args.destination)
-    if source_path == dest_path:
-        raise ValueError("Source and destination must be different files.")
-    source = source_path.read_bytes()
+    origin = source_path(root, args.source)
+    dest_path = source_path(root, args.destination)
+    language = LANGUAGES[origin.suffix]
+    if LANGUAGES[dest_path.suffix] != language:
+        raise ValueError("Source and destination must use the same language.")
+    in_place = origin == dest_path
+    if in_place and (not args.replace or args.source_add or args.dest_use or args.visibility):
+        raise ValueError("For an in-place edit, supply only exact replacements.")
+    source = origin.read_bytes()
     dest = dest_path.read_bytes() if dest_path.exists() else None
-    parser = Parser(Language(tree_sitter_rust.language()))
-    node, begin, end = item_bounds(parser, source, args.first, args.last, args.symbol)
+    parser = None if language == "assembly" else make_parser(language)
+    if language == "rust":
+        node, begin, end = item_bounds(parser, source, args.first, args.last, args.symbol)
+    elif language == "assembly":
+        begin, end = assembly_bounds(source, args.first, args.last, args.symbol)
+    else:
+        tree = parse(parser, source, args.source)
+        begin, end = find_item(tree, source, language, args.first, args.last, args.symbol)
     item = source[begin:end]
     newline = b"\r\n" if b"\r\n" in source else b"\n"
     if args.visibility is not None:
+        if language != "rust":
+            raise ValueError("--visibility currently applies to Rust.")
         existing = next((child for child in node.children if child.type == "visibility_modifier"), None)
         left = existing.start_byte if existing else node.start_byte
         right = existing.end_byte if existing else left
@@ -104,14 +117,39 @@ def changes(root, args):
         visibility = {"private": b"", "parent": b"pub(super) ", "crate": b"pub(crate) ",
                       "public": b"pub "}[args.visibility]
         item = source[begin:left] + visibility + source[right:end]
-    src_extra = statements(parser, args.source_add, newline, {"use_declaration", "mod_item"})
-    dst_extra = statements(parser, args.dest_use, newline, {"use_declaration"})
+    for before, after in args.replace:
+        needle = before.encode()
+        if not needle or item.count(needle) != 1:
+            raise ValueError("Replacement text must match exactly once inside the block.")
+        item = item.replace(needle, after.encode(), 1)
+    if in_place:
+        updated = source[:begin] + item + source[end:]
+        if updated == source:
+            raise ValueError("No changes to apply.")
+        if parser is None:
+            check_assembly(updated)
+        else:
+            parse(parser, updated, args.source)
+        return [(args.source, source, updated)]
+    allowed = {
+        "rust": ({"use_declaration", "mod_item"}, {"use_declaration"}),
+        "c": ({"preproc_include", "declaration"}, {"preproc_include"}),
+        "javascript": ({"import_statement", "export_statement"}, {"import_statement"}),
+    }.get(language, (set(), set()))
+    src_extra = statements(parser, args.source_add, newline, allowed[0])
+    dst_extra = statements(parser, args.dest_use, newline, allowed[1])
+    if language == "assembly":
+        dst_extra = b".text" + newline
     prior = dest or b""
     separator = newline if prior.endswith(b"\n") else newline * 2 if prior else b""
     src_after = source[:begin] + src_extra + source[end:]
     dst_after = prior + separator + dst_extra + item
-    parse(parser, src_after, args.source)
-    parse(parser, dst_after, args.destination)
+    if parser is None:
+        check_assembly(src_after)
+        check_assembly(dst_after)
+    else:
+        parse(parser, src_after, args.source)
+        parse(parser, dst_after, args.destination)
     return [(args.source, source, src_after), (args.destination, dest, dst_after)]
 
 
@@ -151,6 +189,8 @@ def main():
     parser.add_argument("destination")
     parser.add_argument("--source-add", action="append", default=[], help="Explicit external mod or use declaration")
     parser.add_argument("--dest-use", action="append", default=[], help="Explicit use declaration at destination")
+    parser.add_argument("--replace", nargs=2, action="append", default=[], metavar=("OLD", "NEW"),
+                        help="Replace one exact occurrence within the moved block")
     parser.add_argument("--visibility", choices=("private", "parent", "crate", "public"))
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--risk-report", action="store_true", help="Show CodeGraph integration edges")
@@ -165,7 +205,10 @@ def main():
         files = changes(root, args)
         patch = patch_bytes(files)
         before_edges = None
-        if args.risk_report:
+        language = LANGUAGES[Path(args.source).suffix]
+        if args.risk_report and language in {"html", "css", "assembly"}:
+            print(f"CodeGraph integration edges unavailable for {language} in this version.")
+        elif args.risk_report:
             before_edges = graph_boundary(root, args.codegraph, args.source, args.symbol, args.first, args.last)
             print(report(before_edges, "Indexed connections before move"))
         if args.apply:
@@ -194,7 +237,8 @@ def main():
                     except (ValueError, OSError) as sync_error:
                         raise ValueError(f"{failure}\nMove reverted. Index refresh failed: {sync_error}") from sync_error
                 raise ValueError(f"{failure}\nMove reverted.") from failure
-        print(f"{'Moved' if args.apply else 'Preview'} {args.symbol}: "
+        action = "Edited" if args.source == args.destination else "Moved"
+        print(f"{action if args.apply else 'Preview'} {args.symbol}: "
               f"{args.source}:{args.first}-{args.last} -> {args.destination}")
         if args.verify_tests:
             print(f"Cargo inventory unchanged ({len(baseline)} tests and benchmarks).")

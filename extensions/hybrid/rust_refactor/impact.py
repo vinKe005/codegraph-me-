@@ -9,10 +9,10 @@ DEPENDENCIES = {"calls", "references", "imports", "type_of", "implements",
 def boundary(index, path, symbol, first=None, last=None):
     nodes = {node["id"]: node for node in index["nodes"]}
     items = [node for node in nodes.values()
-             if node["path"] == path and node["name"] == symbol and node["language"] == "rust"
+             if node["path"] == path and node["name"] == symbol
              and (first is None or first <= node["line"] <= node["end_line"] <= last)]
     if len(items) != 1:
-        raise ValueError(f"Expected one indexed Rust item {symbol!r} in {path}, found {len(items)}.")
+        raise ValueError(f"Expected one indexed source item {symbol!r} in {path}, found {len(items)}.")
     item = items[0]
     inside = {node["id"] for node in nodes.values()
               if node["path"] == path and item["line"] <= node["line"] <= node["end_line"] <= item["end_line"]}

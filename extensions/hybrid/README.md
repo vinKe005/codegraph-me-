@@ -173,3 +173,28 @@ the shape of the graph, and a zero-edge report means the index found no connecti
 Pair the report with `--verify-tests` and the project gate when evaluating integration.
 If the post-move graph refresh or symbol lookup fails, the script reverses the patch
 and attempts to refresh the restored source.
+
+## Move or edit C, JavaScript, HTML, CSS and assembly blocks
+
+Install the same optional dependencies from `rust_refactor/requirements.txt`. The existing
+`move_item.py SOURCE FIRST LAST SYMBOL DESTINATION` command accepts inclusive line ranges
+and previews by default. Add `--apply` to write the patch. Use the same path for source and
+destination with `--replace OLD NEW` to edit the block in place. A replacement must match
+exactly once within the selected block. Replacements also work when moving to a different
+file.
+
+| Language | Block and symbol |
+| --- | --- |
+| C | Top-level function definition in `.c` or `.h`. Use its function name. |
+| JavaScript | Top-level named function or class, including exported declarations, in `.js`, `.mjs` or `.cjs`. |
+| HTML | Complete element in `.html` or `.htm` on its own lines. Use its tag name or `#id` when it has an ID. The destination append point is intended for HTML fragments. |
+| CSS | Top-level style rule in `.css`. Use the full selector, quoted when needed. |
+| Assembly | GNU x86-64 function in `.s` or `.asm` with `.type`, its label and `.size`. Include associated `.globl` in the range when applicable. GNU `as` is required. |
+
+C and JavaScript accept explicit source declarations and destination includes or imports.
+The `--dest-use` option takes the complete declaration. Rust, C, JavaScript, HTML and CSS
+use Tree-sitter syntax checks. Assembly is assembled to a temporary object. Run the project's
+build and tests to check linking, module loading, and browser behavior.
+
+`--risk-report` supports Rust, C and JavaScript items that CodeGraph indexes. For HTML,
+CSS and standalone assembly the command reports that graph coverage is unavailable.
