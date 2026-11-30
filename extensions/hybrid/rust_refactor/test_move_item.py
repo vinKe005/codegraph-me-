@@ -56,9 +56,9 @@ class MoveItemTest(unittest.TestCase):
 
     def test_move_and_edit_additional_languages(self):
         fixtures = {
-            "c": ("int count(void) { return 2; }\n", "count", "return 2", "return 3"),
-            "js": ("export function count() { return 2; }\n", "count", "return 2", "return 3"),
-            "html": ('<div id="count">2</div>\n', "#count", ">2<", ">3<"),
+            "c": ("int count(void) { return 2; }\n", "count", "2", "3"),
+            "js": ("export function count() { return 2; }\n", "count", "2", "3"),
+            "html": ('<div id="count">2</div>\n', "#count", "2", "3"),
             "css": (".count { margin: 2px; }\n", ".count", "2px", "3px"),
         }
         if shutil.which("as"):

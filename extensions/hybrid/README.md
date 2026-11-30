@@ -114,10 +114,16 @@ background writers for that checkout idle during mutations.
 | `graph_preview_mutation(operation, node_id, value, anchors, position)` | Generic entry point for `rename`, `alter_type`, `add_field` and `patch_logic`. |
 
 An anchor has `node_id`, `line`, `expected` and `replacement`. A single preview can include
-Python and R anchors on downstream lineage nodes. Each anchor must match exactly once on the
-specified line in the node's indexed span. The edits preserve other source bytes. The COBOL
-writer keeps fixed-format edits within column 72 and checks supported layouts. Python uses
-`ast.parse` and R uses local `Rscript` to parse candidate files before application.
+Python and R anchors on downstream lineage nodes. Each anchor must match a unique complete
+syntax node starting on the given line and ending within the indexed span. Supply the complete
+quoted literal to change a string. Python uses LibCST byte spans on UTF-8 source. R uses local
+`Rscript` parse data and converts source columns to UTF-8 byte offsets. The patch checks the
+original bytes and keeps surrounding formatting intact. Both languages also receive a syntax
+check after editing.
+
+The COBOL writer finds clause operands as tokens and preserves columns 1–7 and the
+identification area from column 73. An edit that requires crossing column 72 is rejected.
+Continuation generation requires dialect-specific validation.
 
 The journal in `.codegraph/hybrid/mutations.db` contains before/after source snapshots and stays
 on disk for rollback. Transactions coordinate through a local SQLite lock and use per-file atomic
@@ -179,9 +185,9 @@ and attempts to refresh the restored source.
 Install the same optional dependencies from `rust_refactor/requirements.txt`. The existing
 `move_item.py SOURCE FIRST LAST SYMBOL DESTINATION` command accepts inclusive line ranges
 and previews by default. Add `--apply` to write the patch. Use the same path for source and
-destination with `--replace OLD NEW` to edit the block in place. A replacement must match
-exactly once within the selected block. Replacements also work when moving to a different
-file.
+destination with `--replace OLD NEW` to edit the block in place. A replacement must match exactly
+one complete syntax node within the selected block. Assembly requires a complete token.
+Replacements also work when moving to a different file.
 
 | Language | Block and symbol |
 | --- | --- |

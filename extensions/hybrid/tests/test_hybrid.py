@@ -8,9 +8,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from byte_edits import Edit, apply_edits, select_edit
 from cobol_lineage.build import OUTPUT, build
 from cobol_lineage.layout import layout
-from mcp_proxy.mutation import MutationEngine
+from mcp_proxy.mutation import MutationEngine, fixed_columns
+from mcp_proxy.syntax_anchors import python_spans, r_spans
 from mcp_proxy.query import Query, changed_paths
 from mcp_proxy.server import bounded, bounded_tokens, create_server
 
@@ -61,6 +63,40 @@ class LayoutTest(unittest.TestCase):
     def test_variable_layout_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "unsupported"):
             layout("01 A.\n05 B PIC X OCCURS 1 TO 4 DEPENDING ON C.\n")
+
+
+class ByteAnchorTest(unittest.TestCase):
+    def test_python_excludes_comments_and_partial_string_matches(self):
+        source = 'é = "needle"  # needle\r\nvalue = f(\r\n    é,\r\n)\r\n'.encode()
+        spans = [(start, end) for _, _, start, end in python_spans(source)]
+        with self.assertRaisesRegex(ValueError, "complete syntax node"):
+            select_edit(source, spans, b"needle", b"other")
+        edit = select_edit(source, spans, 'f(\r\n    é,\r\n)'.encode(), b"f(3)")
+        self.assertEqual(apply_edits(source, [edit]), 'é = "needle"  # needle\r\nvalue = f(3)\r\n'.encode())
+
+    @unittest.skipUnless(shutil.which("Rscript"), "Rscript unavailable")
+    def test_r_unicode_and_tab_offsets(self):
+        source = '\té <- "í"; f(é) # f(é)\r\n'.encode()
+        spans = [(start, end) for _, _, start, end in r_spans(source, Path.cwd())]
+        edit = select_edit(source, spans, "f(é)".encode(), b"f(3)")
+        self.assertEqual(apply_edits(source, [edit]), '\té <- "í"; f(3) # f(é)\r\n'.encode())
+
+    def test_fixed_columns_keep_identification_area_and_refuse_overflow(self):
+        declaration = b"000001 01 SALES.".ljust(72) + b"TRAILER1\r\n"
+        offset = declaration.index(b"SALES")
+        edit = Edit(offset, b"SALES", b"TOTAL-SALES")
+        changed = apply_edits(declaration, fixed_columns(declaration, [edit], {1}))
+        self.assertEqual(changed[:7], declaration[:7])
+        self.assertEqual(changed[72:], b"TRAILER1\r\n")
+        self.assertIn(b"TOTAL-SALES", changed[:72])
+        with self.assertRaisesRegex(ValueError, "column 72"):
+            fixed_columns(declaration, [Edit(offset, b"SALES", b"X" * 72)], {1})
+
+    def test_shared_editor_rejects_stale_and_overlapping_spans(self):
+        with self.assertRaisesRegex(ValueError, "Source bytes changed"):
+            apply_edits(b"abcd", [Edit(0, b"xx", b"y")])
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            apply_edits(b"abcd", [Edit(0, b"ab", b"x"), Edit(1, b"bc", b"y")])
 
 
 class IntegrationTest(unittest.TestCase):

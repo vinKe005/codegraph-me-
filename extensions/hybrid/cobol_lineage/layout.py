@@ -18,20 +18,29 @@ class Item:
     children: list = field(default_factory=list)
 
 
-def source_lines(text):
-    fixed = False
+def source_areas(text):
+    fixed = None
     for number, line in enumerate(text.splitlines(), 1):
         directive = re.search(r">>\s*SOURCE\s+(?:FORMAT\s+)?(?:IS\s+)?(FREE|FIXED)", line, re.I)
         if directive:
             fixed = directive[1].upper() == "FIXED"
             continue
-        if fixed or (len(line) > 6 and line[:6].isdigit() and line[6] in " */-"):
-            if len(line) < 7 or line[6] in "*/":
-                continue
-            line = line[7:72]
-        elif re.match(r"^ {6}[*\/]", line):
+        conventional = len(line) >= 7 and (
+            line[:7] == "       " or (line[:6].isdigit() and line[6] in " */-")
+        )
+        use_fixed = fixed if fixed is not None else conventional
+        if use_fixed and (len(line) < 7 or line[6] in "*/"):
             continue
-        yield number, line.split("*>", 1)[0]
+        if not use_fixed and re.match(r"^ {6}[*\/]", line):
+            continue
+        start = 7 if use_fixed else 0
+        area = line[start:72] if use_fixed else line
+        yield number, area, start
+
+
+def source_lines(text):
+    for number, area, _ in source_areas(text):
+        yield number, area.split("*>", 1)[0]
 
 
 def layout(text):

@@ -10,14 +10,18 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import tokenize
 import uuid
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 
+from byte_edits import Edit, apply_edits, select_edit
 from cobol_lineage.build import OUTPUT, build
 from cobol_lineage.graph import CONFIG
-from cobol_lineage.layout import ENTRY, PICTURE, layout, source_lines
+from cobol_lineage.layout import layout, source_areas
 from .query import Query
+from .syntax_anchors import python_spans, r_spans
 
 COBOL_NAME = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*")
 TX_ID = re.compile(r"[a-f0-9]{32}")
@@ -45,33 +49,75 @@ def line_range(content, line):
     return start, lines[line - 1]
 
 
-def anchor(data, line, expected, replacement):
-    if not expected or "\n" in expected or "\r" in expected:
-        raise ValueError("An anchor must identify exact text on one source line.")
-    start, row = line_range(data, line)
-    needle = expected.encode()
-    if row.count(needle) != 1:
-        raise ValueError(f"Anchor must match exactly once on line {line}: {expected!r}")
-    begin = start + row.index(needle)
-    return begin, begin + len(needle), replacement.encode()
+def cobol_tokens(area):
+    index = 0
+    while index < len(area):
+        if area[index].isspace():
+            index += 1
+            continue
+        if area.startswith("*>", index):
+            return
+        start = index
+        quote = area[index] if area[index] in {"'", '"'} else None
+        index += 1
+        if quote:
+            while index < len(area):
+                index += 1
+                if area[index - 1] == quote:
+                    if index == len(area) or area[index] != quote:
+                        break
+                    index += 1
+        elif area[start] != ".":
+            while (index < len(area) and not area[index].isspace()
+                   and area[index] != "." and not area.startswith("*>", index)):
+                index += 1
+        yield area[start:index], start, index
+
+
+def clause_operand(tokens, keywords, optional_is=False):
+    for index, (word, _, _) in enumerate(tokens[:-1]):
+        if word.upper() in keywords:
+            operand = index + 1
+            if optional_is and tokens[operand][0].upper() == "IS":
+                operand += 1
+            if operand < len(tokens):
+                return tokens[operand]
+    return None
 
 
 def declaration(data, node):
     line = node["line"]
     _, row = line_range(data, line)
     raw = row.decode().rstrip("\r\n")
-    rows = dict(source_lines(data.decode()))
-    code = rows.get(line, "")
-    match = ENTRY.match(code)
-    if not match or match[2].upper() != node["name"].upper():
+    areas = {number: (area, start) for number, area, start in source_areas(data.decode())}
+    code, start = areas.get(line, ("", 0))
+    tokens = list(cobol_tokens(code))
+    if len(tokens) < 2 or tokens[0][0] != f'{node["level"]:02d}' or tokens[1][0].upper() != node["name"].upper():
         raise ValueError("The COBOL declaration changed. Refresh the graph.")
-    fixed = raw[:7] == "       " or (len(raw) >= 7 and raw[:6].isdigit()) or (
-        len(raw) >= 7 and raw[7:72].split("*>", 1)[0] == code and raw != code
-    )
-    start = 7 if raw[7:72].split("*>", 1)[0] == code else 0
-    if fixed and ("\t" in raw or not raw.isascii() or len(raw) > 72):
-        raise ValueError("Editing fixed COBOL requires space indentation and no sequence text after column 72.")
-    return raw, code, match, start, fixed
+    if start and ("\t" in raw[:72] or not raw[:72].isascii() or raw[6] != " "):
+        raise ValueError("Fixed COBOL edits require an ASCII declaration on a normal source line.")
+    return raw, tokens, start
+
+
+def fixed_columns(source, edits, lines):
+    result = list(edits)
+    for number in lines:
+        start, row = line_range(source, number)
+        chunk = row.rstrip(b"\r\n")
+        locals_ = [edit for edit in edits if start <= edit.start < start + len(chunk)]
+        if not locals_:
+            continue
+        if any(edit.start < start + 7 or edit.end > start + min(72, len(chunk)) for edit in locals_):
+            raise ValueError("Fixed COBOL edit exceeds the code area.")
+        local = [Edit(edit.start - start, edit.expected, edit.replacement) for edit in locals_]
+        changed = apply_edits(chunk[:72], local)
+        if len(changed.rstrip(b" ")) > 72:
+            raise ValueError("Mutation crosses fixed COBOL column 72.")
+        width = min(72, len(chunk))
+        changed = changed[:72].ljust(width)
+        result = [edit for edit in result if edit not in locals_]
+        result.append(Edit(start, chunk[:72], changed))
+    return result
 
 
 def validate(source, data, root):
@@ -135,46 +181,50 @@ class MutationEngine:
         originals = {path: source_file(self.root, path).read_bytes()}
         data = originals[path]
         edits = {path: []}
+        syntax = {}
         fixed_lines = set()
         notes = []
         if operation in {"rename", "alter_type", "add_field"}:
             if node["kind"] not in {"cobol_field", "cobol_group"} or Path(path).suffix.lower() != ".cpy":
                 raise ValueError("This schema operation requires a COBOL copybook node.")
-            raw, code, match, column, fixed = declaration(data, node)
+            raw, tokens, column = declaration(data, node)
+            fixed = bool(column)
             number = node["line"]
             if fixed:
                 fixed_lines.add(number)
             start, _ = line_range(data, number)
 
             def span(left, right, replacement):
-                return (start + len(raw[:column + left].encode()),
-                        start + len(raw[:column + right].encode()), replacement.encode())
+                begin = start + len(raw[:column + left].encode())
+                end = start + len(raw[:column + right].encode())
+                return Edit(begin, data[begin:end], replacement.encode())
 
             if operation == "rename":
                 if not COBOL_NAME.fullmatch(value):
                     raise ValueError("Invalid COBOL data name.")
-                edits[path].append(span(*match.span(2), value.upper()))
+                edits[path].append(span(*tokens[1][1:], value.upper()))
                 parent = node["qualified_name"].rpartition(".")[0]
                 for sibling in layout(data.decode()):
                     if (sibling["redefines"] != node["name"]
                             or sibling["qualified_name"].rpartition(".")[0] != parent):
                         continue
-                    row, statement, _, prefix, is_fixed = declaration(data, sibling)
-                    reference = re.search(r"\bREDEFINES\s+([\w-]+)", statement, re.I)
-                    if not reference or reference[1].upper() != node["name"]:
+                    row, sibling_tokens, prefix = declaration(data, sibling)
+                    reference = clause_operand(sibling_tokens[2:], {"REDEFINES"})
+                    if not reference or reference[0].upper() != node["name"]:
                         raise ValueError("A REDEFINES reference spans multiple lines.")
                     row_start, _ = line_range(data, sibling["line"])
-                    left, right = reference.span(1)
-                    edits[path].append((row_start + len(row[:prefix + left].encode()),
-                                        row_start + len(row[:prefix + right].encode()), value.upper().encode()))
-                    if is_fixed:
+                    _, left, right = reference
+                    begin = row_start + len(row[:prefix + left].encode())
+                    end = row_start + len(row[:prefix + right].encode())
+                    edits[path].append(Edit(begin, data[begin:end], value.upper().encode()))
+                    if prefix:
                         fixed_lines.add(sibling["line"])
                 notes.append("Review external COBOL references and dataset contracts before applying.")
             elif operation == "alter_type":
-                picture = PICTURE.search(code.upper())
-                if not picture or picture[1] != node.get("picture") or not re.fullmatch(r"[AX9SV()0-9]+", value.upper()):
+                picture = clause_operand(tokens[2:], {"PIC", "PICTURE"}, optional_is=True)
+                if not picture or picture[0].upper() != node.get("picture") or not re.fullmatch(r"[AX9SV()0-9]+", value.upper()):
                     raise ValueError("Provide a supported single-line PIC for the indexed field.")
-                edits[path].append(span(*picture.span(1), value.upper()))
+                edits[path].append(span(*picture[1:], value.upper()))
                 notes.append("Review the changed record layout and consumer types before applying.")
             else:
                 name, _, picture = value.partition(" ")
@@ -196,12 +246,12 @@ class MutationEngine:
                 newline = "\r\n" if b"\r\n" in data else "\n"
                 entry = f"{prefix}{level:02d} {name.upper()} PIC {picture.upper()}.{newline}"
                 _, first_line = line_range(data, number)
-                if not first_line.endswith(b"\n") or not code.rstrip().endswith("."):
+                if not first_line.endswith(b"\n") or tokens[-1][0] != ".":
                     raise ValueError("The group header must end with a period and newline.")
                 offset = start + len(first_line)
                 if fixed and len(entry.rstrip("\r\n").encode()) > 72:
                     raise ValueError("New field crosses fixed COBOL column 72.")
-                edits[path].append((offset, offset, entry.encode()))
+                edits[path].append(Edit(offset, b"", entry.encode()))
         elif operation == "patch_logic":
             if Path(path).suffix.lower() != ".py":
                 raise ValueError("Logic patches currently require a Python symbol.")
@@ -222,25 +272,24 @@ class MutationEngine:
                 raise ValueError("Explicit replacement anchors support Python and R.")
             if target_path not in originals:
                 originals[target_path] = source_file(self.root, target_path).read_bytes()
-            edits.setdefault(target_path, []).append(anchor(
-                originals[target_path], target_line, request["expected"], request["replacement"]))
+            original = originals[target_path]
+            if target_path not in syntax:
+                parse_spans = python_spans(original) if Path(target_path).suffix.lower() == ".py" else r_spans(original, self.root)
+                syntax[target_path] = list(parse_spans)
+            candidates = [(start, end) for first, last, start, end in syntax[target_path]
+                          if first == target_line and last <= (target.get("end_line") or target["line"])
+                          and start == request.get("_offset", start)]
+            edits.setdefault(target_path, []).append(select_edit(
+                original, candidates, request["expected"].encode(), request["replacement"].encode()))
         if operation == "patch_logic" and not edits[path]:
             raise ValueError("Include an exact before/after anchor on the Python node.")
 
         files = {}
         for name, changes in edits.items():
             before = originals[name]
-            after = before
-            end = len(before)
-            for left, right, replacement in sorted(changes, reverse=True):
-                if right > end:
-                    raise ValueError("Edits overlap.")
-                after = after[:left] + replacement + after[right:]
-                end = left
-            if name == path and fixed_lines:
-                for line in fixed_lines:
-                    if len(line_range(after, line)[1].rstrip(b"\r\n")) > 72:
-                        raise ValueError("Mutation crosses fixed COBOL column 72.")
+            if name == path:
+                changes = fixed_columns(before, changes, fixed_lines)
+            after = apply_edits(before, changes)
             validate(source_file(self.root, name), after, self.root)
             if name == path and Path(name).suffix.lower() == ".cpy":
                 names = [row["qualified_name"] for row in layout(after.decode()) if row["name"] != "FILLER"]
@@ -316,10 +365,11 @@ class MutationEngine:
         if any(not isinstance(item, safe_nodes) for item in ast.walk(statement.value)):
             raise ValueError("Extract supports simple expressions over literals and names.")
         # Introducing a local helper must not shadow an existing identifier in the enclosing function.
-        identifiers = re.findall(r"\b[^\W\d]\w*\b", text.decode())
+        identifiers = {token.string for token in tokenize.tokenize(BytesIO(text).readline)
+                       if token.type == tokenize.NAME}
         if new_func_name in identifiers:
             raise ValueError("Choose a fresh helper name.")
-        _, row = line_range(text, line)
+        start, row = line_range(text, line)
         indent = row[:statement.col_offset].decode()
         if not indent or set(indent) - {" "}:
             raise ValueError("Extract requires space indentation.")
@@ -332,7 +382,8 @@ class MutationEngine:
             f"{indent}return {new_func_name}()",
         ])
         return self.preview("patch_logic", node_id, "", [
-            dict(node_id=node_id, line=line, expected=expected, replacement=replacement)
+            dict(node_id=node_id, line=line, expected=expected, replacement=replacement,
+                 _offset=start + statement.col_offset)
         ])
 
     def disconnect(self, source_id, target_id, fallback):
@@ -354,10 +405,11 @@ class MutationEngine:
         if len(matches) != 1:
             raise ValueError("The indexed call must match one direct, single-line Python call.")
         call = matches[0]
-        _, row = line_range(text, line)
+        start, row = line_range(text, line)
         expected = row[call.col_offset:call.end_col_offset].decode()
         return self.preview("patch_logic", source_id, "", [
-            dict(node_id=source_id, line=line, expected=expected, replacement=f"({fallback})")
+            dict(node_id=source_id, line=line, expected=expected, replacement=f"({fallback})",
+                 _offset=start + call.col_offset)
         ])
 
     def change(self, tx_id, rollback=False):

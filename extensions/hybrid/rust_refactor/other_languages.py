@@ -1,6 +1,5 @@
 """Source boundaries for supported C, JavaScript, HTML, CSS and GNU assembly blocks."""
 
-import re
 import subprocess
 import tempfile
 from importlib import import_module
@@ -32,9 +31,12 @@ def item_name(node, language):
         tag = next((child for child in start.named_children if child.type == "tag_name"), None)
         for child in start.named_children:
             if child.type == "attribute":
-                match = re.fullmatch(rb'''id\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))''', child.text, re.I)
-                if match:
-                    return "#" + next(value for value in match.groups() if value).decode()
+                parts = child.named_children
+                if len(parts) == 2 and parts[0].text.lower() == b"id":
+                    value = parts[1]
+                    if value.type == "quoted_attribute_value" and value.named_children:
+                        value = value.named_children[0]
+                    return "#" + value.text.decode()
         if tag and tag.text.lower() not in {b"html", b"head", b"body"}:
             return tag.text.decode()
     return None
@@ -58,23 +60,70 @@ def find_item(tree, source, language, first, last, symbol):
     raise ValueError(f"Range must identify one supported {language} block named {symbol!r} on its own lines.")
 
 
+def assembly_tokens(line):
+    index = 0
+    while index < len(line):
+        if line[index:index + 1].isspace():
+            index += 1
+            continue
+        if line[index:index + 1] == b"#":
+            break
+        start = index
+        token = line[index:index + 1]
+        if token in {b";", b"/"}:
+            raise ValueError("Compound or C-style assembly comments are unsupported here.")
+        index += 1
+        if token == b'"':
+            while index < len(line):
+                current = line[index:index + 1]
+                index += 1
+                if current == b'"':
+                    break
+                if current == b"\\":
+                    index += 1
+        elif token not in {b",", b":", b"-", b"(", b")"}:
+            while index < len(line) and line[index] not in b" \t\r\n,#:-();/":
+                index += 1
+        yield line[start:index], start, index
+
+
 def assembly_bounds(source, first, last, symbol):
-    if not re.fullmatch(r"[A-Za-z_.$][\w.$]*", symbol, re.ASCII):
-        raise ValueError("Provide an ordinary GNU assembly symbol.")
-    lines = source.decode().splitlines(keepends=True)
+    name = symbol.encode()
+    lines = source.splitlines(keepends=True)
     if not 1 <= first < last <= len(lines):
         raise ValueError("Invalid GNU assembly line interval.")
-    item = "".join(lines[first - 1:last])
-    name = re.escape(symbol)
-    if (not re.search(rf"(?m)^\s*\.type[ \t]+{name}[ \t]*,[ \t]*@function[ \t]*$", item)
-            or not re.search(rf"(?m)^{name}:[ \t]*$", item)
-            or not re.fullmatch(rf"[ \t]*\.size[ \t]+{name}[ \t]*,[ \t]*\.[ \t]*-[ \t]*{name}[ \t]*",
-                                lines[last - 1].strip())
-            or re.search(r"(?m)^\s*\.(section|pushsection|popsection|data|bss|macro|include|if\w*)\b", item)
-            or any(label != symbol and not label.startswith(".L")
-                   for label in re.findall(r"(?m)^([\w.$]+):", item))):
+    statements = [[token for token, _, _ in assembly_tokens(line)] for line in lines[first - 1:last]]
+    statements = [row for row in statements if row]
+    type_row = [b".type", name, b",", b"@function"]
+    size_row = [b".size", name, b",", b".", b"-", name]
+    allowed_directives = {b".type", b".size", b".globl", b".global", b".cfi_startproc",
+                          b".cfi_endproc", b".p2align", b".align"}
+    if (not statements or type_row not in statements or [name, b":"] not in statements
+            or statements[-1] != size_row
+            or any(row[0].startswith(b".") and row[0] not in allowed_directives
+                   and not (row[0].startswith(b".L") and row[1:2] == [b":"]) for row in statements)
+            or any(row[1:2] == [b":"] and row[0] != name and not row[0].startswith(b".L")
+                   for row in statements)):
         raise ValueError("Move a GNU function from its .type (or preceding .globl) through its .size.")
-    return len("".join(lines[:first - 1]).encode()), len("".join(lines[:last]).encode())
+    return sum(map(len, lines[:first - 1])), sum(map(len, lines[:last]))
+
+
+def replacement_spans(parser, item):
+    if parser is None:
+        offset = 0
+        for line in item.splitlines(keepends=True):
+            for _, start, end in assembly_tokens(line):
+                yield offset + start, offset + end
+            offset += len(line)
+        return
+    pending = list(parser.parse(item).root_node.named_children)
+    while pending:
+        node = pending.pop()
+        if "comment" in node.type:
+            continue
+        yield node.start_byte, node.end_byte
+        if not any(part in node.type for part in ("string", "attribute_value", "template")):
+            pending.extend(node.named_children)
 
 
 def check_assembly(data):

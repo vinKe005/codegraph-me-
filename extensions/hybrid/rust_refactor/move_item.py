@@ -9,8 +9,11 @@ import sys
 from pathlib import Path
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from byte_edits import apply_edits, select_edit
 from impact import boundary, report
-from other_languages import LANGUAGES, assembly_bounds, check_assembly, find_item, make_parser
+from other_languages import LANGUAGES, assembly_bounds, check_assembly, find_item, make_parser, replacement_spans
 
 ITEMS = {"function_item", "struct_item", "enum_item", "type_item", "const_item",
          "static_item", "trait_item", "union_item"}
@@ -117,11 +120,10 @@ def changes(root, args):
         visibility = {"private": b"", "parent": b"pub(super) ", "crate": b"pub(crate) ",
                       "public": b"pub "}[args.visibility]
         item = source[begin:left] + visibility + source[right:end]
-    for before, after in args.replace:
-        needle = before.encode()
-        if not needle or item.count(needle) != 1:
-            raise ValueError("Replacement text must match exactly once inside the block.")
-        item = item.replace(needle, after.encode(), 1)
+    if args.replace:
+        spans = list(replacement_spans(parser, item))
+        edits = [select_edit(item, spans, before.encode(), after.encode()) for before, after in args.replace]
+        item = apply_edits(item, edits)
     if in_place:
         updated = source[:begin] + item + source[end:]
         if updated == source:
@@ -173,7 +175,6 @@ def inventory(root, cargo_args):
 
 
 def graph_boundary(root, command, path, symbol, first=None, last=None):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from cobol_lineage.structural import read_index
 
     run(root, command, "sync", str(root))
