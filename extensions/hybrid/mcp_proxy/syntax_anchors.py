@@ -1,5 +1,6 @@
 """Locate Python and R syntax spans in the original UTF-8 buffer."""
 
+import os
 import subprocess
 
 import libcst as cst
@@ -33,7 +34,7 @@ def python_spans(source):
 
 
 def r_spans(source, root):
-    result = subprocess.run(["Rscript", "--vanilla", "-e", R_SPANS], cwd=root, input=source,
+    result = subprocess.run([os.environ.get("HYBRID_RSCRIPT", "Rscript"), "--vanilla", "-e", R_SPANS], cwd=root, input=source,
                             check=True, capture_output=True)
     columns = []
     offset = 0

@@ -11,7 +11,19 @@ WRITE = {"to_csv", "to_parquet", "to_sql", "write_csv", "write_parquet", "write_
 
 def python_operations(text):
     tree = ast.parse(text)
-    for statement in tree.body:
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    scoped = []
+    for statement in ast.walk(tree):
+        if not isinstance(statement, ast.stmt):
+            continue
+        scope = parents[statement]
+        while not isinstance(scope, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            scope = parents[scope]
+        scoped.append((statement, scope))
+    for statement, scope in sorted(scoped, key=lambda entry: (entry[0].lineno, entry[0].col_offset)):
+        end_line = getattr(statement, "end_lineno", statement.lineno)
+        location = (statement.lineno, end_line)
+
         if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
             target, value = statement.targets[0], statement.value
             if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
@@ -27,13 +39,13 @@ def python_operations(text):
                     if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute):
                         if value.func.attr == "astype" and value.args:
                             dtype = literal(value.args[0])
-                    yield ("derive", target.value.id, column, inputs, dtype, statement.lineno)
+                    yield (scope, "derive", target.value.id, column, inputs, dtype, *location)
         else:
             target = None
             value = statement.value if isinstance(statement, ast.Expr) else None
         if not isinstance(value, ast.Call) or not isinstance(value.func, ast.Attribute):
             if isinstance(target, ast.Name):
-                yield ("forget", target.id)
+                yield (scope, "forget", target.id)
             continue
         name, receiver = value.func.attr, value.func.value
         if name == "with_columns" and isinstance(target, ast.Name) and isinstance(receiver, ast.Name):
@@ -63,12 +75,12 @@ def python_operations(text):
                 if inputs:
                     operations.append((column, sorted(inputs), dtype))
             if operations:
-                yield ("with_columns", target.id, receiver.id, operations, statement.lineno)
+                yield (scope, "with_columns", target.id, receiver.id, operations, *location)
             else:
-                yield ("forget", target.id)
+                yield (scope, "forget", target.id)
             continue
         if isinstance(target, ast.Name):
-            yield ("forget", target.id)
+            yield (scope, "forget", target.id)
         if name in READ and isinstance(target, ast.Name):
             dataset = literal(value.args[0]) if value.args else next(
                 (literal(kw.value) for kw in value.keywords if kw.arg in {"filepath_or_buffer", "source", "path", "table_name"}),
@@ -82,7 +94,7 @@ def python_operations(text):
                     isinstance(literal(key), str) for key in schema.keys
                 ):
                     names = [literal(key) for key in schema.keys]
-                yield ("read", target.id, dataset, names, statement.lineno)
+                yield (scope, "read", target.id, dataset, names, *location)
         if name in WRITE:
             if name in {"write_table"}:
                 if len(value.args) < 2:
@@ -91,7 +103,7 @@ def python_operations(text):
             else:
                 dataset = value.args[0] if value.args else None
             if isinstance(receiver, ast.Name) and isinstance(literal(dataset), str):
-                yield ("write", receiver.id, literal(dataset), statement.lineno)
+                yield (scope, "write", receiver.id, literal(dataset), *location)
 
 
 def literal(node):

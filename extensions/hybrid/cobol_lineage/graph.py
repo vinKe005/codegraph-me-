@@ -47,6 +47,7 @@ class Graph:
         self.diagnostics = []
         self.datasets = defaultdict(set)
         self.frames = defaultdict(set)
+        self.frame_ends = {}
         self.transfers = []
 
     def node(self, kind, name, *scope, **metadata):
@@ -70,7 +71,8 @@ class Graph:
         self.frames[frame].add(name)
         path, line, variable, language = frame
         return self.node("frame_column", name, *frame, path=path, line=line,
-                         qualified_name=f"{variable}.{name}", language=language)
+                         qualified_name=f"{variable}.{name}", language=language,
+                         end_line=self.frame_ends.get(frame, line))
 
     def wire(self, frame, dataset, direction, line, names=None):
         dataset = self.dataset(dataset)
@@ -111,23 +113,25 @@ class Graph:
                 self.link(source, target, direction, path=frame[0], line=line)
 
     def python(self, path, source):
-        frames = {}
-        for operation in python_operations(source):
-            kind, variable, *args = operation
+        scopes = defaultdict(dict)
+        for scope, kind, variable, *args in python_operations(source):
+            frames = scopes[scope]
             if kind == "forget":
                 frames.pop(variable, None)
             elif kind == "read":
-                dataset, names, line = args
+                dataset, names, line, end_line = args
                 frame = frames[variable] = (path, line, variable, "python")
+                self.frame_ends[frame] = end_line
                 self.wire(frame, dataset, kind, line,
                           names if isinstance(names, (tuple, list)) and all(isinstance(n, str) for n in names) else None)
             elif kind == "write" and variable in frames:
-                dataset, line = args
+                dataset, line, _ = args
                 self.wire(frames[variable], dataset, kind, line)
             elif kind == "with_columns":
-                source_variable, operations, line = args
+                source_variable, operations, line, end_line = args
                 old_frame = frames.get(source_variable)
                 target_frame = frames[variable] = (path, line, variable, "python")
+                self.frame_ends[target_frame] = end_line
                 if old_frame:
                     self.transfers.append((old_frame, target_frame, "carry", line,
                                            {column for column, _, _ in operations}))
@@ -137,10 +141,11 @@ class Graph:
                             self.link(self.frame_column(old_frame, name), target, "transform",
                                       path=path, line=line, dtype=dtype if isinstance(dtype, str) else None)
             elif kind == "derive":
-                column, inputs, dtype, line = args
+                column, inputs, dtype, line, end_line = args
                 # Give the write a new version so casting a column in place is an edge.
                 old_frame = frames.get(variable)
                 target_frame = (path, line, variable, "python")
+                self.frame_ends[target_frame] = end_line
                 if old_frame:
                     self.transfers.append((old_frame, target_frame, "carry", line, {column}))
                 target = self.frame_column(target_frame, column)
@@ -177,7 +182,7 @@ class Graph:
             match = R_MODEL.search(row)
             if match and match[3] in frames:
                 for name in sorted({match[1], *re.findall(r"[A-Za-z_][\w.]*", match[2])} - {"."}):
-                    target = self.node("model_variable", name, path, line, path=path, line=line,
+                    target = self.node("model_variable", name, path, line, path=path, line=line, end_line=line,
                                        language="r", role="response" if name == match[1] else "predictor")
                     self.link(self.frame_column(frames[match[3]], name), target, "model", path=path, line=line)
             assignment = re.match(r"^\s*([\w.]+)\s*(?:<-|=(?!=))", row)

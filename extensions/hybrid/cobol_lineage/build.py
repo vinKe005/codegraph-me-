@@ -33,15 +33,21 @@ def history(root, graph, structural, limit=250):
                       stdout=subprocess.DEVNULL).returncode:
         return {}, {}, []
 
-    commits = git(root, "log", f"-{limit}", "--first-parent", "--format=%H").decode().splitlines()
-    for commit in commits:
-        paths = git(root, "diff-tree", "--root", "-m", "--first-parent", "-r", "--no-commit-id",
-                    "--name-only", "--no-renames", "-z", commit)
-        touched = sorted({os.fsdecode(path) for path in paths.split(b"\0") if path} & files)
-        file_churn.update(touched)
-        # Bulk commits do not provide meaningful evidence of pairwise coupling.
-        if len(touched) <= 40:
-            pairs.update(combinations(touched, 2))
+    changes = git(root, "log", f"-{limit}", "--first-parent", "--name-only", "--no-renames",
+                  "--format=format:%x1e%H", "-z")
+    paths = set()
+    for field in changes.split(b"\0") + [b""]:
+        if not field:
+            touched = sorted(paths & files)
+            file_churn.update(touched)
+            if len(touched) <= 40:
+                pairs.update(combinations(touched, 2))
+            paths.clear()
+            continue
+        if not paths and field.startswith(b"\x1e"):
+            _, _, field = field.partition(b"\n")
+        if field:
+            paths.add(os.fsdecode(field))
 
     books = {node["path"] for node in graph.nodes.values() if node["kind"] == "cobol_field"}
     for book in sorted(books):

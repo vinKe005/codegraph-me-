@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path
 
 from byte_edits import Edit, apply_edits, select_edit
-from cobol_lineage.build import OUTPUT, build
+from cobol_lineage.build import OUTPUT, build, history
+from cobol_lineage.graph import Graph
 from cobol_lineage.layout import layout
 from mcp_proxy.mutation import MutationEngine, fixed_columns
 from mcp_proxy.syntax_anchors import python_spans, r_spans
@@ -130,6 +131,84 @@ class IntegrationTest(unittest.TestCase):
 
     def write(self, name, value):
         (self.root / name).write_text(value, encoding="utf-8")
+
+    @unittest.skipUnless(os.environ.get("HYBRID_RSCRIPT") or shutil.which("Rscript"), "Rscript unavailable")
+    def test_automatic_rename_inside_python_function_and_r(self):
+        self.write("etl.py", """import pandas as pd
+
+def transfer():
+    df = pd.read_fwf(
+        "sales.txt",
+        names=["AMOUNT", "CATEGORY"],  # AMOUNT remains in the comment
+    )
+    df["value"] = df["AMOUNT"].astype("float64")
+    df.to_parquet("sales.parquet")
+
+def independent():
+    df = pd.read_csv("unrelated.csv", names=["AMOUNT"])
+    df.to_csv("unrelated-output.csv")
+""")
+        self.write("codegraph-hybrid.json", json.dumps({
+            "aliases": {"ACCT.SALES": "sales.txt"},
+            "contracts": [{"copybook": "sales.cpy", "dataset": "sales.txt",
+                           "columns": {"SALES.AMOUNT": "AMOUNT", "SALES.CATEGORY": "CATEGORY"}}],
+            "critical_fields": ["sales.cpy:SALES.AMOUNT"],
+        }))
+        build(self.root)
+        graph = Query(self.root)
+        target, = graph.resolve("sales.cpy:SALES.AMOUNT", field=True)
+        frames = [node for node in graph.nodes.values() if node["kind"] == "frame_column"
+                  and node.get("path") == "etl.py" and node["name"] == "AMOUNT"]
+        self.assertIn((4, 7), {(node["line"], node["end_line"]) for node in frames})
+        engine = MutationEngine(self.root, lambda: None)
+        diff = engine.preview("rename", target, "TOTAL", propagate=True)
+        engine.change(diff.split()[1])
+        python = (self.root / "etl.py").read_text()
+        self.assertIn('names=["TOTAL", "CATEGORY"],  # AMOUNT remains', python)
+        self.assertIn('df["TOTAL"].astype', python)
+        self.assertIn('names=["AMOUNT"]', python)
+        self.assertIn("lm(total ~ CATEGORY", (self.root / "model.R").read_text())
+        self.assertIn("model_variable", "\n".join(Query(self.root).trace("TOTAL")))
+        config = json.loads((self.root / "codegraph-hybrid.json").read_text())
+        self.assertEqual(config["contracts"][0]["columns"]["SALES.TOTAL"], "TOTAL")
+
+    def test_oversized_mcp_preview_discards_both_journal_rows(self):
+        from fastmcp import Client
+
+        command = os.environ.get("HYBRID_CODEGRAPH_BIN")
+        if command:
+            shutil.rmtree(self.root / ".codegraph")
+            subprocess.run([command, "init", "--yes", "--local-only", str(self.root)],
+                           cwd=self.root, check=True, capture_output=True)
+        build(self.root)
+        target, = Query(self.root).resolve("sales.cpy:SALES.AMOUNT", field=True)
+
+        async def run():
+            async with Client(create_server(self.root, command or "codegraph", budget=128, enable_mutations=True)) as client:
+                response = await client.call_tool("graph_rename_symbol", {
+                    "node_id": target, "new_name": "TOTAL", "propagate": False,
+                })
+                self.assertIn("Preview exceeds the response budget", response.content[0].text)
+
+        asyncio.run(run())
+        with sqlite3.connect(self.root / OUTPUT / "mutations.db") as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM plans").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM files").fetchone()[0], 0)
+
+    def test_git_history_preserves_unusual_paths_and_commit_boundaries(self):
+        paths = ["\netl.py", "model\x1e.R"]
+        for path in paths:
+            self.write(path, "# original\n")
+        command = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        subprocess.run(["git", "add", "--", *paths], cwd=self.root, check=True)
+        subprocess.run([*command, "commit", "-qm", "Initial"], cwd=self.root, check=True)
+        subprocess.run([*command, "commit", "--allow-empty", "-qm", "Empty"], cwd=self.root, check=True)
+        self.write(paths[0], "# updated\n")
+        subprocess.run(["git", "add", "--", paths[0]], cwd=self.root, check=True)
+        subprocess.run([*command, "commit", "-qm", "Edit"], cwd=self.root, check=True)
+        structural = {"nodes": [{"id": str(i), "path": path} for i, path in enumerate(paths)], "edges": []}
+        churn, _, _ = history(self.root, Graph({}), structural)
+        self.assertEqual(churn, {paths[0]: 2, paths[1]: 1})
 
     def test_trace_blast_and_scope(self):
         build(self.root)

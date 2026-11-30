@@ -215,6 +215,7 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
             def preview():
                 result = callback()
                 if cap(result) != result:
+                    engine.discard_preview(result.split(maxsplit=2)[1])
                     return ["Preview exceeds the response budget. Increase --budget or request a smaller mutation."]
                 return [result]
             return answer(preview)
@@ -231,9 +232,12 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
             return reviewed_preview(lambda: engine.preview(operation, node_id, value, anchors or (), position))
 
         @server.tool
-        def graph_rename_symbol(node_id: str, new_name: str, anchors: list[EditAnchor] | None = None) -> ToolResult:
-            """Preview renaming a copybook symbol with explicit downstream edits."""
-            return reviewed_preview(lambda: engine.preview("rename", node_id, new_name, anchors or ()))
+        def graph_rename_symbol(
+            node_id: str, new_name: str, anchors: list[EditAnchor] | None = None, propagate: bool = True
+        ) -> ToolResult:
+            """Preview a copybook rename and matching downstream Python and R edits."""
+            return reviewed_preview(lambda: engine.preview("rename", node_id, new_name, anchors or (),
+                                                           propagate=propagate))
 
         @server.tool
         def graph_alter_field_type(

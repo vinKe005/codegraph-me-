@@ -4,6 +4,7 @@ import ast
 import difflib
 import hashlib
 import json
+import keyword
 import os
 import re
 import sqlite3
@@ -29,6 +30,14 @@ TX_ID = re.compile(r"[a-f0-9]{32}")
 
 def digest(content):
     return hashlib.sha256(content).digest()
+
+
+def match_case(value, spelling):
+    if spelling.islower():
+        return value.lower()
+    if spelling.isupper():
+        return value.upper()
+    return value.title() if spelling.istitle() else value
 
 
 def source_file(root, name):
@@ -129,7 +138,7 @@ def validate(source, data, root):
             raise ValueError(f"No supported declarations in {source.name}")
     elif suffix == ".r":
         subprocess.run(
-            ["Rscript", "--vanilla", "-e", 'invisible(parse(file=file("stdin")))'],
+            [os.environ.get("HYBRID_RSCRIPT", "Rscript"), "--vanilla", "-e", 'invisible(parse(file=file("stdin")))'],
             cwd=root, input=data, check=True, capture_output=True
         )
 
@@ -172,7 +181,14 @@ class MutationEngine:
         """)
         return db
 
-    def preview(self, operation, node_id, value, anchors=(), position=None):
+    def discard_preview(self, tx_id):
+        if not TX_ID.fullmatch(tx_id):
+            raise ValueError("Invalid preview transaction ID.")
+        with closing(self._journal()) as db, db:
+            if db.execute("DELETE FROM plans WHERE id = ? AND status = 'previewed'", (tx_id,)).rowcount:
+                db.execute("DELETE FROM files WHERE tx = ?", (tx_id,))
+
+    def preview(self, operation, node_id, value, anchors=(), position=None, propagate=False):
         graph = Query(self.root, structure=True)
         node = graph.nodes.get(node_id)
         if not node or not node.get("path"):
@@ -259,6 +275,57 @@ class MutationEngine:
             raise ValueError("Supported operations: rename, alter_type, add_field, patch_logic.")
 
         reachable, _ = graph.walk([node_id], graph.outgoing)
+
+        def source_spans(target_path):
+            if target_path not in originals:
+                originals[target_path] = source_file(self.root, target_path).read_bytes()
+            original = originals[target_path]
+            if target_path not in syntax:
+                spans = python_spans(original) if Path(target_path).suffix.lower() == ".py" else r_spans(original, self.root)
+                syntax[target_path] = list(spans)
+            return original, syntax[target_path]
+
+        anchors = list(anchors)
+        if operation == "rename" and propagate:
+            old_name = node["name"].casefold()
+            matching = {
+                identity for identity in reachable
+                if graph.nodes[identity]["kind"] in {"frame_column", "model_variable"}
+                and graph.nodes[identity]["name"].casefold() == old_name
+            }
+            # A transform can read the old column while producing a differently named column.
+            usages = {
+                downstream for identity in matching for downstream, edge in graph.outgoing[identity]
+                if edge["kind"] == "transform"
+                and graph.nodes[downstream].get("path") == edge.get("path")
+                and graph.nodes[downstream].get("line") == edge.get("line")
+            }
+            for identity in sorted(matching | usages):
+                target = graph.nodes[identity]
+                target_path = target["path"]
+                if Path(target_path).suffix.lower() not in {".py", ".r"}:
+                    continue
+                original, spans = source_spans(target_path)
+                for first, last, left, right in sorted(set(spans)):
+                    if not target["line"] <= first <= last <= (target.get("end_line") or target["line"]):
+                        continue
+                    expected = original[left:right].decode()
+                    quoted = len(expected) > 1 and expected[0] in {"'", '"'} and expected[-1] == expected[0]
+                    spelling = expected[1:-1] if quoted else expected
+                    if spelling.casefold() != old_name:
+                        continue
+                    replacement = match_case(value, spelling)
+                    if quoted:
+                        replacement = expected[0] + replacement + expected[-1]
+                    elif (not replacement.isidentifier()
+                          or keyword.iskeyword(replacement)
+                          or (Path(target_path).suffix.lower() == ".r"
+                              and replacement in {"if", "else", "repeat", "while", "function", "for", "in",
+                                                  "next", "break", "TRUE", "FALSE", "NULL", "Inf", "NaN", "NA"})):
+                        raise ValueError(f"Rename requires a valid identifier for {target_path}:{first}.")
+                    anchors.append(dict(node_id=identity, line=first, expected=expected,
+                                        replacement=replacement, _offset=left, _automatic=True))
+
         for request in anchors:
             target = graph.nodes.get(request["node_id"])
             if (not target or not target.get("path") or not target.get("line")
@@ -270,17 +337,15 @@ class MutationEngine:
                 raise ValueError("Anchor is outside the indexed node span.")
             if Path(target_path).suffix.lower() not in {".py", ".r"}:
                 raise ValueError("Explicit replacement anchors support Python and R.")
-            if target_path not in originals:
-                originals[target_path] = source_file(self.root, target_path).read_bytes()
-            original = originals[target_path]
-            if target_path not in syntax:
-                parse_spans = python_spans(original) if Path(target_path).suffix.lower() == ".py" else r_spans(original, self.root)
-                syntax[target_path] = list(parse_spans)
-            candidates = [(start, end) for first, last, start, end in syntax[target_path]
+            original, spans = source_spans(target_path)
+            candidates = [(start, end) for first, last, start, end in spans
                           if first == target_line and last <= (target.get("end_line") or target["line"])
                           and start == request.get("_offset", start)]
-            edits.setdefault(target_path, []).append(select_edit(
-                original, candidates, request["expected"].encode(), request["replacement"].encode()))
+            edit = select_edit(original, candidates, request["expected"].encode(), request["replacement"].encode())
+            pending = edits.setdefault(target_path, [])
+            if request.get("_automatic") and any(other.start < edit.end and edit.start < other.end for other in pending):
+                continue
+            pending.append(edit)
         if operation == "patch_logic" and not edits[path]:
             raise ValueError("Include an exact before/after anchor on the Python node.")
 
@@ -313,7 +378,14 @@ class MutationEngine:
             for contract in config.get("contracts", []):
                 columns = contract.get("columns")
                 if contract["copybook"] == path and columns is not None:
-                    updated = {renamed(field): alias for field, alias in columns.items()}
+                    updated = {
+                        renamed(field): (
+                            match_case(value, alias)
+                            if propagate and field == old and isinstance(alias, str)
+                            and alias.casefold() == node["name"].casefold() else alias
+                        )
+                        for field, alias in columns.items()
+                    }
                     if len(updated) != len(columns):
                         raise ValueError("Mutation would merge two contract columns.")
                     contract["columns"] = updated

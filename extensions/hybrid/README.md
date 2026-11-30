@@ -105,7 +105,7 @@ background writers for that checkout idle during mutations.
 
 | Tool | Supported edits |
 | --- | --- |
-| `graph_rename_symbol(node_id, new_name, anchors)` | A COPYBOOK data name, matching single-line sibling REDEFINES, and qualified names in configured contracts and critical fields. Provide explicit downstream edits through `anchors`. |
+| `graph_rename_symbol(node_id, new_name, anchors, propagate=True)` | Rename a COPYBOOK data name, sibling REDEFINES, and matching downstream Python and R syntax nodes. Matching contract columns and critical-field paths follow the rename. Set `propagate=False` for explicit anchors only. |
 | `graph_alter_field_type(field_id, new_pic, anchors)` | Replace a single-line COBOL PIC and recalculate layout. Supply consumer type changes or casts through `anchors`. |
 | `graph_add_field(parent_record_id, name, picture)` | Insert an elementary field as the first child of a COPYBOOK group. |
 | `graph_patch_node_logic(node_id, anchors)` | Apply exact source replacements within a Python node. |
@@ -130,7 +130,7 @@ on disk for rollback. Transactions coordinate through a local SQLite lock and us
 replacement. After an interruption during application, use rollback with the original transaction
 ID. External editors and independent watchers do not participate in this lock.
 
-Downstream propagation uses explicit anchors. General semantic refactoring, COBOL procedure
+Rename propagation follows existing lineage and edits matching syntax nodes in indexed statements. Explicit anchors can override automatic edits. Set `HYBRID_RSCRIPT` when the R executable used by mutation parsing and validation is outside PATH. General semantic refactoring, COBOL procedure
 rewrites, automatic cast/filler insertion, and GnuCOBOL/Ruff/mypy/lintr quality gates are beyond
 the current implementation. Run the affected project tests before merging. The token meter
 covers mutation tool responses. `--metrics` also records serialized tool argument sizes for comparison runs. The proposed
