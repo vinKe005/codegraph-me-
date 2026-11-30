@@ -1,78 +1,14 @@
 """Request a semantic Rust rename and convert its LSP edits to verified byte spans."""
 
+import asyncio
 import json
 import os
 import subprocess
-import time
 from collections import defaultdict
 from pathlib import Path
-from queue import Empty, Queue
-from threading import Thread
 
 
 ENCODINGS = {"utf-8": ("utf-8", 1), "utf-16": ("utf-16-le", 2), "utf-32": ("utf-32-le", 4)}
-
-
-class _Connection:
-    def __init__(self, process, deadline):
-        self.process = process
-        self.deadline = deadline
-        self.messages = Queue()
-        self.request_id = 0
-        self.ready = False
-        Thread(target=self._read, daemon=True).start()
-
-    def _read(self):
-        stream = self.process.stdout
-        try:
-            while True:
-                header = stream.readline()
-                if not header:
-                    return
-                headers = {}
-                while header.strip():
-                    name, value = header.split(b":", 1)
-                    headers[name.lower()] = value.strip()
-                    header = stream.readline()
-                self.messages.put(json.loads(stream.read(int(headers[b"content-length"]))))
-        except (OSError, ValueError, KeyError) as error:
-            self.messages.put(error)
-        finally:
-            self.messages.put(None)
-
-    def send(self, **message):
-        body = json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode()
-        self.process.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
-        self.process.stdin.flush()
-
-    def receive(self):
-        try:
-            remaining = self.deadline - time.monotonic()
-            if remaining <= 0:
-                raise Empty
-            message = self.messages.get(timeout=remaining)
-        except Empty as error:
-            raise ValueError("Timed out waiting for rust-analyzer to index the Cargo workspace.") from error
-        if message is None or isinstance(message, Exception):
-            raise ValueError("rust-analyzer closed its LSP connection before the rename completed.")
-        if "method" in message and "id" in message:
-            if message["method"] == "workspace/configuration":
-                self.send(id=message["id"], result=[None] * len(message["params"]["items"]))
-            else:
-                self.send(id=message["id"], error={"code": -32601, "message": "Unsupported client request"})
-        if message.get("method") == "experimental/serverStatus":
-            self.ready = message["params"].get("quiescent", False)
-        return message
-
-    def request(self, method, params):
-        self.request_id += 1
-        self.send(id=self.request_id, method=method, params=params)
-        while True:
-            message = self.receive()
-            if "method" not in message and message.get("id") == self.request_id:
-                if "error" in message:
-                    raise ValueError(message["error"]["message"])
-                return message.get("result")
 
 
 def position_offset(data, position, encoding):
@@ -94,8 +30,8 @@ def position_to_byte_offset(file_path, line, character, encoding="utf-16", *, sn
     return position_offset(data, {"line": line, "character": character}, encoding)
 
 
-def declaration_position(connection, document, node):
-    symbols = connection.request("textDocument/documentSymbol", {"textDocument": document}) or []
+async def declaration_position(connection, document, node):
+    symbols = await connection.request("textDocument/documentSymbol", {"textDocument": document}) or []
     candidates = []
     while symbols:
         symbol = symbols.pop()
@@ -125,60 +61,150 @@ def workspace_edits(result):
     return groups
 
 
-class LSPClient:
+class AsyncLSPClient:
     def __init__(self, command, root):
         self.command = command
         self.root = Path(root).resolve()
+        self.process = None
+        self._pending_requests = {}
+        self._next_id = 0
+        self._lock = asyncio.Lock()
+        self.operation = asyncio.Lock()
+        self._reader = None
+        self._recovery = None
+        self._ready = asyncio.Event()
+        self._initialized = False
+        self._closing = False
+        self.versions = {}
 
-    def rename(self, source, node, new_name, data):
-        root = self.root
-        workspace = next((parent for parent in source.parents
-                          if parent.is_relative_to(root) and (parent / "Cargo.toml").is_file()), root)
-        if (root / "Cargo.toml").is_file():
-            workspace = root
-        command = self.command
-        with subprocess.Popen([command], cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL) as process:
+    async def send(self, **message):
+        body = json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode()
+        if self.process is None:
+            raise ConnectionError("LSP connection closed")
+        stream = self.process.stdin
+        stream.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        await stream.drain()
+
+    async def request(self, method, params):
+        self._next_id += 1
+        key = self._next_id
+        future = asyncio.get_running_loop().create_future()
+        self._pending_requests[key] = future
+        try:
+            await self.send(id=key, method=method, params=params)
+            return await asyncio.wait_for(future, 60)
+        finally:
+            self._pending_requests.pop(key, None)
+
+    async def _read_loop(self, process):
+        try:
+            while True:
+                header = await process.stdout.readuntil(b"\r\n\r\n")
+                fields = dict(line.lower().split(b":", 1) for line in header.strip().split(b"\r\n"))
+                size = int(fields[b"content-length"])
+                if size < 0:
+                    raise ValueError("Invalid LSP payload size")
+                message = json.loads(await process.stdout.readexactly(size))
+                method = message.get("method")
+                if method == "experimental/serverStatus":
+                    if message["params"].get("quiescent"):
+                        self._ready.set()
+                elif method and "id" in message:
+                    if method == "workspace/configuration":
+                        await self.send(id=message["id"], result=[None] * len(message["params"]["items"]))
+                    else:
+                        await self.send(id=message["id"], error={"code": -32601, "message": "Unsupported"})
+                elif not method:
+                    future = self._pending_requests.get(message.get("id"))
+                    if future and not future.done():
+                        if "error" in message:
+                            future.set_exception(ValueError(message["error"]["message"]))
+                        else:
+                            future.set_result(message.get("result"))
+        except (EOFError, OSError, ValueError, KeyError, asyncio.LimitOverrunError):
+            pass
+        finally:
+            for future in self._pending_requests.values():
+                if not future.done():
+                    future.set_exception(ConnectionError("LSP connection closed"))
+            self._ready.set()
+            if process.returncode is None and not self._closing:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            await process.wait()
+            restart = self._initialized and not self._closing
+            self._initialized = False
+            self.process = None
+            if restart:
+                self._recovery = asyncio.create_task(self._recover())
+
+    async def _recover(self):
+        try:
+            async with self.operation:
+                await self.start()
+        except (ValueError, OSError):
+            pass  # A later request may retry after a failed restart.
+
+    async def start(self):
+        async with self._lock:
+            if self._closing:
+                raise ConnectionError("LSP client is closing")
+            if self._initialized:
+                return
+            self.versions.clear()
+            self._ready.clear()
+            process = await asyncio.create_subprocess_exec(
+                self.command, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL)
+            self.process = process
+            self._reader = asyncio.create_task(self._read_loop(process))
             try:
-                analyzer = _Connection(process, time.monotonic() + 60)
-                uri = workspace.as_uri()
-                initialized = analyzer.request("initialize", {
+                uri = self.root.as_uri()
+                result = await self.request("initialize", {
                     "processId": os.getpid(), "rootUri": uri,
-                    "workspaceFolders": [{"uri": uri, "name": workspace.name}],
-                    "capabilities": {
-                        "textDocument": {"documentSymbol": {"hierarchicalDocumentSymbolSupport": True}},
-                        "general": {"positionEncodings": ["utf-8", "utf-16"]},
-                        "workspace": {"workspaceEdit": {"documentChanges": True}},
-                        "experimental": {"serverStatusNotification": True},
-                    },
-                })
-                capabilities = initialized["capabilities"]
-                if not capabilities.get("renameProvider"):
-                    raise ValueError("rust-analyzer does not advertise textDocument/rename.")
-                encoding = capabilities.get("positionEncoding", "utf-16")
-                if encoding not in ENCODINGS:
-                    raise ValueError(f"Unsupported rust-analyzer position encoding: {encoding}")
-                analyzer.send(method="initialized", params={})
-                document = {"uri": source.as_uri()}
-                analyzer.send(method="textDocument/didOpen", params={"textDocument": {
-                    **document, "version": 1, "languageId": "rust", "text": data.decode(),
-                }})
-                while not analyzer.ready:
-                    analyzer.receive()
-                position = declaration_position(analyzer, document, node)
-                result = analyzer.request("textDocument/rename", {
-                    "textDocument": document, "position": position,
-                    "newName": new_name,
-                })
-                analyzer.request("shutdown", None)
-                analyzer.send(method="exit")
-                process.wait(timeout=3)
-            finally:
-                if process.poll() is None:
-                    process.terminate()
+                    "workspaceFolders": [{"uri": uri, "name": self.root.name}],
+                    "capabilities": {"general": {"positionEncodings": ["utf-16"]},
+                                     "experimental": {"serverStatusNotification": True},
+                                     "textDocument": {"documentSymbol": {"hierarchicalDocumentSymbolSupport": True}},
+                                     "workspace": {"workspaceEdit": {"documentChanges": True}}}})
+                caps = result["capabilities"]
+                if not caps.get("renameProvider") or caps.get("positionEncoding", "utf-16") != "utf-16":
+                    raise ValueError("LSP requires rename support and UTF-16 positions")
+                await self.send(method="initialized", params={})
+                await asyncio.wait_for(self._ready.wait(), 60)
+                if process.returncode is not None or process is not self.process:
+                    raise ConnectionError("LSP stopped during initialization")
+                self._initialized = True
+            except BaseException:
+                if process.returncode is None:
                     try:
-                        process.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
                         process.kill()
+                    except ProcessLookupError:
+                        pass
+                await self._reader
+                raise
 
-        return result or {}, encoding
+    async def request_rename(self, file, line, char, new_name):
+        return await self.request("textDocument/rename", {
+            "textDocument": {"uri": file.as_uri()}, "position": {"line": line, "character": char},
+            "newName": new_name})
+
+    async def shutdown(self):
+        self._closing = True
+        async with self._lock:
+            process = self.process
+            if process:
+                try:
+                    await asyncio.wait_for(self.request("shutdown", None), 3)
+                    await self.send(method="exit")
+                    await asyncio.wait_for(process.wait(), 3)
+                except (OSError, ValueError):
+                    if process.returncode is None:
+                        try:
+                            process.kill()
+                        except ProcessLookupError:
+                            pass
+                finally:
+                    await self._reader

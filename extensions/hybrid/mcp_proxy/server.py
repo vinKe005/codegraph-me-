@@ -1,5 +1,7 @@
 """Proxy the local CodeGraph MCP server and expose lineage-aware tools over stdio."""
 
+from contextlib import asynccontextmanager
+import asyncio
 import argparse
 import hashlib
 import json
@@ -20,7 +22,7 @@ from mcp.types import TextContent
 from cobol_lineage.build import OUTPUT, build
 from cobol_lineage.graph import CONFIG
 
-from .lsp_client import LSPClient, position_to_byte_offset, workspace_edits
+from .lsp_client import AsyncLSPClient, declaration_position, position_to_byte_offset, workspace_edits
 from .mutation import ByteEdit, MutationEngine, source_file
 from .query import Query, changed_paths
 
@@ -28,7 +30,7 @@ TRUNCATED = "\n[Response truncated by local budget.]"
 TEST_PATTERNS = ["test_*.py", "*_test.py", "test-*.R", "tests/*.R", "tests/testthat/*.R"]
 
 
-def rust_rename_edits(client, root, source, node, new_name):
+def rust_snapshot(root, source, node):
     paths = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.rs"],
                                     cwd=root)
     versions = {}
@@ -45,7 +47,28 @@ def rust_rename_edits(client, root, source, node, new_name):
     if hashlib.sha256(data).hexdigest() != node.get("source_hash"):
         raise ValueError("Rust declaration is stale. Sync CodeGraph before renaming.")
 
-    result, encoding = client.rename(source, node, new_name, data)
+    return versions, data
+
+
+async def rust_rename_edits(client, root, source, node, new_name):
+    async with client.operation:
+        versions, data = await asyncio.to_thread(rust_snapshot, root, source, node)
+        await client.start()
+        changes = [{"uri": p.as_uri(), "type": 3 if p not in versions else 2 if p in client.versions else 1}
+                   for p in versions.keys() | client.versions.keys() if versions.get(p) != client.versions.get(p)]
+        if client.versions and changes:
+            await client.send(method="workspace/didChangeWatchedFiles", params={"changes": changes})
+        client.versions = versions
+        document = {"uri": source.as_uri()}
+        await client.send(method="textDocument/didOpen", params={"textDocument": {
+            **document, "languageId": "rust", "version": 1, "text": data.decode()}})
+        try:
+            pos = await declaration_position(client, document, node)
+            result = await client.request_rename(source, pos["line"], pos["character"], new_name)
+        finally:
+            if client.process:
+                await client.send(method="textDocument/didClose", params={"textDocument": document})
+    encoding = "utf-16"
     changes = []
     for uri, edits in workspace_edits(result or {}).items():
         parsed = urlsplit(uri)
@@ -184,8 +207,17 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
     )
     provider = ProxyProvider(lambda: ProxyClient(transport))
     meter = ResponseBudget(root, cap, metrics, token_count, budget, high_usage)
+    client = AsyncLSPClient(os.environ.get("HYBRID_RUST_ANALYZER", "rust-analyzer"), root)
+
+    @asynccontextmanager
+    async def lifespan(server):
+        try:
+            yield {}
+        finally:
+            await client.shutdown()
+
     server = FastMCP(
-        "CodeGraph Hybrid",
+        "CodeGraph Hybrid", lifespan=lifespan,
         instructions="Use CodeGraph tools for structural queries. Use trace_data_field for COBOL-to-R lineage, "
                      "safe_blast_radius for combined structural and data impact, suggest_test_scope for test evidence, "
                      "and token_usage for response budget usage.",
@@ -251,32 +283,27 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
                         if graph.nodes[identity].get("language") == "rust" and graph.nodes[identity].get("path")] or ["No source-backed nodes found."]
             return answer(query)
 
-        def reviewed_preview(callback):
-            def preview():
-                result = callback()
-                if cap(result) != result:
-                    engine.discard_preview(result.split(maxsplit=2)[1])
-                    return ["Preview exceeds the response budget. Increase --budget or request a smaller mutation."]
-                return [result]
-            return answer(preview)
-
         @server.tool
-        def graph_rename_symbol(node_id: str, new_name: str) -> ToolResult:
+        async def graph_rename_symbol(node_id: str, new_name: str) -> ToolResult:
             """Preview a semantic Rust workspace rename for an indexed declaration."""
-            def preview():
+            try:
                 graph = Query(root, structure=True)
                 node = graph.nodes.get(node_id)
                 if not node or node.get("language") != "rust" or not node.get("path"):
                     raise ValueError("Select an indexed Rust declaration to rename.")
                 source = source_file(root, node["path"])
-                client = LSPClient(os.environ.get("HYBRID_RUST_ANALYZER", "rust-analyzer"), root)
-                edits, versions = rust_rename_edits(client, root, source, node, new_name)
+                edits, versions = await rust_rename_edits(client, root, source, node, new_name)
                 affected, _ = graph.walk([node_id], graph.impact, depth=3)
                 scores = [graph.risk[n]["score"] for n in affected if n in graph.risk]
                 risk = f"R risk {max(scores):.3f}" if scores else "R risk unavailable"
                 tx_id = engine.create_transaction(edits, expected_hashes=versions)
-                return f"Transaction {tx_id} | {risk} | {len(affected)} impacted nodes\n{engine.diff(tx_id)}"
-            return reviewed_preview(preview)
+                result = f"Transaction {tx_id} | {risk} | {len(affected)} impacted nodes\n{engine.diff(tx_id)}"
+                if cap(result) != result:
+                    engine.discard_preview(tx_id)
+                    result = "Preview exceeds the response budget. Increase --budget or request a smaller mutation."
+            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+                result = str(error)
+            return ToolResult(content=result)
 
         def writable_target(path):
             return path.suffix == ".rs"

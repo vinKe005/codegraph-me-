@@ -100,7 +100,8 @@ class MutationEngine:
             data = before
             limit = len(before)
             previous = None
-            for edit in sorted(group, key=lambda item: item.start_byte, reverse=True):
+            group.sort(key=lambda edit: edit.start_byte, reverse=True)
+            for edit in group:
                 start, end = edit.start_byte, edit.end_byte
                 if not 0 <= start <= end <= limit or start == previous:
                     raise ValueError(f"Invalid or overlapping edit in {path}")

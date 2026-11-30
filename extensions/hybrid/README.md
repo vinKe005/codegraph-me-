@@ -146,8 +146,8 @@ Inspect the move with `git diff -M --color=always --color-moved`. For a newly cr
 use `git add -N -- src/evaluation.rs` before inspecting it in the working-tree diff.
 
 For a Rust rename, use `graph_mutation_targets` to find the declaration and pass its ID to
-`graph_rename_symbol`. The MCP starts a local rust-analyzer, waits for workspace indexing, and
-requests LSP `textDocument/rename`. Install Cargo and rust-analyzer, or set
+`graph_rename_symbol`. The MCP starts a local rust-analyzer on the first rename, reuses it across previews, and
+requests LSP `textDocument/rename` after indexing. The daemon restarts after an unexpected disconnect. An interrupted preview can be requested again. Closing the MCP server shuts down the daemon. Install Cargo and rust-analyzer, or set
 `HYBRID_RUST_ANALYZER` to the analyzer executable. The returned edits to existing workspace
 Rust files are staged for the standard preview, commit, and rollback workflow. Rust renames
 are semantic across the Cargo workspace and use no manual anchors. LSP file operations, such as renaming a module file, are
