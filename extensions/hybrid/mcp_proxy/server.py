@@ -22,7 +22,7 @@ from mcp.types import TextContent
 from cobol_lineage.build import OUTPUT, build
 from cobol_lineage.graph import CONFIG
 
-from .lsp_client import AsyncLSPClient, declaration_position, position_to_byte_offset, workspace_edits
+from .lsp_client import AsyncLSPClient, declaration_symbol, position_to_byte_offset, workspace_edits
 from .mutation import ByteEdit, MutationEngine, source_file
 from .query import Query, changed_paths
 
@@ -50,7 +50,8 @@ def rust_snapshot(root, source, node):
     return versions, data
 
 
-async def rust_rename_edits(client, root, source, node, new_name):
+@asynccontextmanager
+async def rust_declaration(client, root, source, node):
     async with client.operation:
         versions, data = await asyncio.to_thread(rust_snapshot, root, source, node)
         await client.start()
@@ -63,11 +64,34 @@ async def rust_rename_edits(client, root, source, node, new_name):
         await client.send(method="textDocument/didOpen", params={"textDocument": {
             **document, "languageId": "rust", "version": 1, "text": data.decode()}})
         try:
-            pos = await declaration_position(client, document, node)
-            result = await client.request_rename(source, pos["line"], pos["character"], new_name)
+            symbol = await declaration_symbol(client, document, node)
+            yield versions, data, symbol
         finally:
             if client.process:
                 await client.send(method="textDocument/didClose", params={"textDocument": document})
+
+
+def deletion_edit(path, data, span, start_line, end_line):
+    start = position_to_byte_offset(path, **span["start"], snapshot=data)
+    end = position_to_byte_offset(path, **span["end"], snapshot=data)
+    if start_line is not None or end_line is not None:
+        if start_line is None or end_line is None or not (
+            span["start"]["line"] < start_line <= end_line <= span["end"]["line"] + 1
+        ):
+            raise ValueError("Provide an inclusive pair of source lines inside the selected symbol.")
+        offsets = [0] + [i + 1 for i, byte in enumerate(data) if byte == 10]
+        left = offsets[start_line - 1]
+        right = offsets[end_line] if end_line < len(offsets) else len(data)
+        if left >= end or (left < start and data[left:start].strip()) or (right > end and data[end:right].strip()):
+            raise ValueError("Selected lines include source outside the symbol.")
+        start, end = left, right
+    return ByteEdit(path, start, end, b"")
+
+
+async def rust_rename_edits(client, root, source, node, new_name):
+    async with rust_declaration(client, root, source, node) as (versions, _, symbol):
+        pos = symbol["selectionRange"]["start"]
+        result = await client.request_rename(source, pos["line"], pos["character"], new_name)
     encoding = "utf-16"
     changes = []
     for uri, edits in workspace_edits(result or {}).items():
@@ -283,16 +307,14 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
                         if graph.nodes[identity].get("language") == "rust" and graph.nodes[identity].get("path")] or ["No source-backed nodes found."]
             return answer(query)
 
-        @server.tool
-        async def graph_rename_symbol(node_id: str, new_name: str) -> ToolResult:
-            """Preview a semantic Rust workspace rename for an indexed declaration."""
+        async def preview_edit(node_id, plan):
             try:
                 graph = Query(root, structure=True)
                 node = graph.nodes.get(node_id)
                 if not node or node.get("language") != "rust" or not node.get("path"):
-                    raise ValueError("Select an indexed Rust declaration to rename.")
+                    raise ValueError("Select an indexed Rust declaration.")
                 source = source_file(root, node["path"])
-                edits, versions = await rust_rename_edits(client, root, source, node, new_name)
+                edits, versions = await plan(source, node)
                 affected, _ = graph.walk([node_id], graph.impact, depth=3)
                 scores = [graph.risk[n]["score"] for n in affected if n in graph.risk]
                 risk = f"R risk {max(scores):.3f}" if scores else "R risk unavailable"
@@ -304,6 +326,22 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
             except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
                 result = str(error)
             return ToolResult(content=result)
+
+        @server.tool
+        async def graph_rename_symbol(node_id: str, new_name: str) -> ToolResult:
+            """Preview a semantic Rust workspace rename for an indexed declaration."""
+            return await preview_edit(node_id, lambda source, node: rust_rename_edits(
+                client, root, source, node, new_name))
+
+        @server.tool
+        async def graph_delete_code(node_id: str, start_line: int | None = None,
+                                    end_line: int | None = None) -> ToolResult:
+            """Preview deletion of a Rust declaration or inclusive 1-based file lines within it."""
+            async def plan(source, node):
+                async with rust_declaration(client, root, source, node) as (versions, data, symbol):
+                    edit = deletion_edit(node["path"], data, symbol["range"], start_line, end_line)
+                    return [edit], versions
+            return await preview_edit(node_id, plan)
 
         def writable_target(path):
             return path.suffix == ".rs"

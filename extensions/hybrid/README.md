@@ -103,7 +103,9 @@ background writers for that checkout idle during mutations.
 4. Use `graph_rollback(tx_id)` to restore the previous files and refresh the graph. Rollback refuses
    to overwrite subsequent edits.
 
-The writable MCP tool is `graph_rename_symbol(node_id, new_name)`. It resolves
+Use `graph_delete_code(node_id)` to preview removal of the Rust declaration span supplied by rust-analyzer. Pass both `start_line` and `end_line` to delete inclusive, 1-based file lines inside the declaration. Callers remain in place. Review impact and run the project tests after applying.
+
+For renames use `graph_rename_symbol(node_id, new_name)`. It resolves
 the declaration using LSP document symbols and journals the byte edits proposed by
 rust-analyzer. COBOL, Python and R contribute read-only lineage and risk analysis.
 

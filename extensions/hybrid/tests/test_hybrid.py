@@ -156,7 +156,9 @@ def independent():
             self.write(f"{crate}/Cargo.toml", f'[package]\nname = "{crate}"\nversion = "0.1.0"\nedition = "2021"\n')
         with (self.root / "app/Cargo.toml").open("a") as output:
             output.write('[dependencies]\nlibrary = { path = "../library" }\n')
-        self.write("library/src/lib.rs", "pub fn original() -> u32 { 42 }\n")
+        original = b"pub fn original() -> u32 { 42 }\r\npub fn spare() {\r\n    let _ = 1;\r\n}\r\n"
+        library_file = self.root / "library/src/lib.rs"
+        library_file.write_bytes(original)
         caller = b'#[test]\r\nfn call() { let _ = "caf\xc3\xa9"; assert_eq!(library::original(), 42); }\r\n'
         (self.root / "app/src/lib.rs").write_bytes(caller)
         subprocess.run([binary, "init", "--yes", "--local-only", str(self.root)], cwd=self.root,
@@ -187,6 +189,19 @@ def independent():
                 rolled = await client.call_tool("graph_rollback", {"tx_id": tx_id})
                 self.assertIn("reverted", rolled.content[0].text)
                 self.assertEqual((self.root / "app/src/lib.rs").read_bytes(), caller)
+                spare, = Query(self.root, structure=True).resolve("spare")
+                for args, deleted in [({"start_line": 3, "end_line": 3}, b"    let _ = 1;\r\n"),
+                                      ({}, b"pub fn spare() {\r\n    let _ = 1;\r\n}")]:
+                    plan = await client.call_tool("graph_delete_code", {"node_id": spare, **args})
+                    self.assertTrue(plan.content[0].text.startswith("Transaction"), plan.content[0].text)
+                    self.assertEqual(library_file.read_bytes(), original)
+                    tx = plan.content[0].text.split()[1]
+                    await client.call_tool("graph_commit_transaction", {"tx_id": tx, "approved": True})
+                    self.assertEqual(library_file.read_bytes(), original.replace(deleted, b""))
+                    await client.call_tool("graph_rollback", {"tx_id": tx})
+                    self.assertEqual(library_file.read_bytes(), original)
+                outside = await client.call_tool("graph_delete_code", {"node_id": spare, "start_line": 1, "end_line": 3})
+                self.assertIn("inside the selected symbol", outside.content[0].text)
         asyncio.run(run())
 
     def test_rust_lsp_utf16_position(self):

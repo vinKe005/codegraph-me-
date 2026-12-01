@@ -30,7 +30,7 @@ def position_to_byte_offset(file_path, line, character, encoding="utf-16", *, sn
     return position_offset(data, {"line": line, "character": character}, encoding)
 
 
-async def declaration_position(connection, document, node):
+async def declaration_symbol(connection, document, node):
     symbols = await connection.request("textDocument/documentSymbol", {"textDocument": document}) or []
     candidates = []
     while symbols:
@@ -44,7 +44,7 @@ async def declaration_position(connection, document, node):
         selected = symbol["selectionRange"]["start"]
         if (node["line"] - 1 <= selected["line"] < node["end_line"]
                 and span["end"]["line"] == node["end_line"] - 1):
-            candidates.append(selected)
+            candidates.append(symbol)
     if len(candidates) != 1:
         raise ValueError("LSP could not uniquely identify the indexed Rust declaration.")
     return candidates[0]
