@@ -12,6 +12,20 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### New Features
+
+- Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
+- Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
+- Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.
+- ArkTS now parses in the native Rust engine, so indexing HarmonyOS and OpenHarmony projects is faster.
+- Solidity now parses in the native Rust engine, so indexing Solidity projects is faster.
+- Erlang now parses in the native Rust engine, so indexing Erlang projects is faster.
+
+### Fixes
+
+- Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
+- A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
+
 
 ## [1.6.7] - 2026-11-30
 

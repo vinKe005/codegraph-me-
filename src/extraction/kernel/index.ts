@@ -113,6 +113,60 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // --max-deferral 0.3; the RATE, not the count, is the signal (flutter
   // HEAD drifts).
   'dart',
+  // Milestone 1 of the all-Rust engine (2026-11-30): parity swept 0-diff on
+  // nix-darwin / home-manager / ALL of nixpkgs + full-init dump-diffs
+  // byte-identical. Nix error incidence is 0.00% (0 of ~50,000 files across
+  // the three) — any deferral on a nix sweep is a walker-bug signal.
+  'nix',
+  // Rust-port milestone 1 (2026-11-30): parity swept 0-diff on CompactGUI/
+  // PolicyPlus/PCL/staxrip/SCrawler + roslyn's VB compiler (1,552 clean files,
+  // full objects in order) + full-init dump-diffs byte-identical. The native
+  // grammar is the patched govindbanura revision the shipped wasm rebuilds
+  // byte-identical from. Error incidence 0–13% both-arm grammar reality
+  // (column-0 GoTo labels, `x!Key` dictionary access, unsupported `Default`
+  // members) — SCrawler/PCL sweeps use --max-deferral 0.2; a deferral JUMP is
+  // the bug signal. preParse (the appended final newline) rides the hoist.
+  'vbnet',
+  // Milestone 1 (2026-11-30): parity swept 0-diff on terraform-aws-vpc /
+  // terraform-google-kubernetes-engine / cloudposse terraform-aws-components
+  // + terraform-aws-eks and opentofu's .tf/.tfvars/.tofu files (4,004 clean
+  // files byte-parity of 4,007) + full-init dump-diffs byte-identical ×4. Error incidence is
+  // ~0% (the only deferrals are opentofu's deliberately invalid testdata,
+  // both-arm): any deferral on an ordinary module sweep is a walker-bug signal.
+  'terraform',
+  // Rust-port milestone 1 (2026-11-30): a dialect of the TS/JS walker (the
+  // reference is TypeScript's extractor plus the ArkUI shapes). Parity swept
+  // 0-diff on HarmoneyOpenEye / CoolMallArkTS / the OpenHarmony samples
+  // monorepo + full-init dump-diffs byte-identical; the native grammar is
+  // crate tree-sitter-arkts =0.2.0, every table identical to the shipped
+  // wasm. Error incidence 0-0.3% both-arm: a deferral JUMP is the bug
+  // signal. preParse (TypeScript's, offset-preserving) rides the hoist.
+  'arkts',
+  // Rust-port milestone 1 (2026-11-30): parity swept 0-diff on v3-core/
+  // openzeppelin-contracts/chainlink-evm/optimism contracts-bedrock + the
+  // solc compiler's own semantic/syntax test corpus (6,017 clean files) +
+  // full-init dump-diffs byte-identical ×3. Error incidence is the 2024
+  // grammar's lag behind the language (named mapping parameters, file-level
+  // events, `using … global`): 0% on v3-core, 3% chainlink, 13% OZ, both
+  // arms — sweeps over OZ-style code use --max-deferral 0.2; a JUMP past the
+  // wasm arm's own hasError count is the bug signal.
+  'solidity',
+  // Rust port milestone 1 (2026-11-30): parity swept 0-diff on cowboy/
+  // ejabberd/emqx (3,112 clean files incl. the OTP .app/.app.src resource
+  // files) + full-init dump-diffs byte-identical ×3. Erlang error incidence
+  // is 0% on cowboy/ejabberd and 0.51% on emqx (newer syntax the 0.19
+  // grammar lacks, both arms): any deferral on cowboy/ejabberd-style code is
+  // a walker-bug signal.
+  'erlang',
+  // Not 'objc' (2026-12-01): the kernel has an Objective-C walker at parity
+  // (0-diff on AFNetworking / SDWebImage / react-native), reachable with
+  // CODEGRAPH_KERNEL_LANGS=objc or =all. It is not routed by default: a
+  // quarter to a third of real Objective-C files have parse errors, each pays
+  // a native parse before the wasm one, and the two cost the same here, so
+  // extraction measured 1.33x/1.07x/1.04x of the reference on AFNetworking/
+  // SDWebImage/iTerm2 but 0.89x/0.80x/0.75x on YYKit/react-native/realm-swift.
+  // It joins this set once the kernel extracts trees with errors itself, or
+  // the native parse is faster than the wasm one.
 ]);
 
 /**

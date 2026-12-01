@@ -53,6 +53,12 @@ mod swift;
 mod textutil;
 mod python;
 mod tsjs;
+mod nix;
+mod vbnet;
+mod terraform;
+mod solidity;
+mod erlang;
+mod objc;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -243,7 +249,10 @@ pub fn extract_file(
     // instead of a SIGSEGV that kills the entire indexer process. And its
     // parse is cancelled past `parse_budget_ms` (parse_budget.rs, #3274), a
     // `timeout:` error, instead of a thread that spins until the process dies.
-    let out = parse_budget::with_budget(parse_budget_ms, || stack::run_guarded(|| match language.as_str() {
+    // The same guard holds the arena to a budget set by the source's length
+    // (stack.rs): a long nested chain whose callee names grow with the square
+    // of its depth defers instead of asking for more memory than there is.
+    let out = parse_budget::with_budget(parse_budget_ms, || stack::run_guarded(content.len(), || match language.as_str() {
         "java" => java::extract(&file_path, &content),
         "python" => python::extract(&file_path, &content),
         "go" => go::extract(&file_path, &content),
@@ -258,6 +267,13 @@ pub fn extract_file(
         "lua" | "luau" => lua::extract(&file_path, &content, &language),
         "scala" => scala::extract(&file_path, &content),
         "dart" => dart::extract(&file_path, &content),
+        "nix" => nix::extract(&file_path, &content),
+        "vbnet" => vbnet::extract(&file_path, &content),
+        "terraform" => terraform::extract(&file_path, &content),
+        "arkts" => tsjs::extract(&file_path, &content, &language),
+        "solidity" => solidity::extract(&file_path, &content),
+        "erlang" => erlang::extract(&file_path, &content),
+        "objc" => objc::extract(&file_path, &content),
         _ => tsjs::extract(&file_path, &content, &language),
     }))
     .map_err(Error::from_reason)?;
