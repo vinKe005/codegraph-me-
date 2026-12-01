@@ -48,3 +48,21 @@ Interagir com o código pelo grafo de forma GENERALIZADA: o grafo não deve priv
 
 ## Itens fora do escopo desta rodada (decisão do dono pendente)
 Unificar as listas de linguagens; reduzir os 137 ramos `this.language ==`; levar rename/delete/teste/lineage para as tools nativas (`src/mcp/tools.ts`, muda contrato do produto); novos executores (go test, vitest/jest) e backends LSP (pyright, tsserver).
+
+## Passo em andamento quando a sessão foi abortada (retomar daqui)
+Tarefa: provar se as 18 falhas do `npm test` já existiam sem as nossas mudanças. Estado: ABORTADA no meio; nada a desfazer (worktree e junction temporários foram removidos, `node_modules` intacto).
+Dado parcial: baseline (HEAD ec5b56b9) rodando os 9 arquivos deu 13 falhas (ui-server-api 1; function-ref, mcp-daemon, query-pool e large-file-indexing passaram). Esperado no run completo: 18 (worktree-detection 8, ui-server-api 2, windows-powershell-module-path 2, 1 cada em installer-targets, function-ref, mcp-daemon, query-pool, ui-trails, large-file-indexing). Os mesmos arquivos NÃO foram rodados no commit 67ed9c0b.
+Como terminar (nada de git stash; use worktree):
+1. `git worktree add ../baseline ec5b56b9` e ligar `node_modules` (junction no Windows; remova a junction com `rmdir` ANTES de `git worktree remove`, sem `/s`) ou rode `npm ci` lá.
+2. Nos dois lugares (baseline e este commit): `npx vitest run __tests__/installer-targets.test.ts __tests__/function-ref.test.ts __tests__/ui-server-api.test.ts __tests__/mcp-daemon.test.ts __tests__/query-pool.test.ts __tests__/ui-trails.test.ts __tests__/worktree-detection.test.ts __tests__/windows-powershell-module-path.test.ts __tests__/large-file-indexing.test.ts` e comparar falhas por arquivo. Qualquer arquivo que falhe SÓ no commit novo é regressão nossa.
+3. `npm test` completo leva mais de 25 min; rode em background e por último (a suíte do gate `npm run gate` leva ~20 min).
+
+## Próximos passos, em ordem
+1. Fechar a comparação acima (sem ela, não declare o `npm test` limpo).
+2. `rustup component add rust-analyzer`, compilar o CLI, definir `HYBRID_CODEGRAPH_BIN` e provar o rename Rust com rollback; trocar os decoradores dos 2 testes de rename para `rust_analyzer_usable()`.
+3. Responder as decisões D1-D7 do `docs/plano-tia-oraculo-sop.md` (padrão = recomendações), o local do store do Chroma, o modelo de embedding (nomic-embed-text) e se o Ollama está instalado (qwen2.5-coder:3b + nomic-embed-text).
+4. Executar o plano na ordem: fatia 0 já cumprida por este commit; depois 1 (matar árvore de processos no Windows) -> 2 -> 3 -> 5 -> 6, e a 4 (ingest neutro) em paralelo.
+5. Opcional: CHANGELOG `[Unreleased]` (mudança visível: sementes do explore passam a ignorar testes por `isTestPath`, que é mais amplo que a regex antiga) — não fizemos.
+
+## Equipe de agentes (nomes para retomar)
+explorador-haiku (triagem/gate), planner e architect (só leem), tdd-guide (executa, Sonnet), code-reviewer e security-reviewer (só leem), build-error-resolver. Skill usada: planejar-e-executar-tarefa. Regra do dono: gate completo UMA vez no fim; achado alto/médio aberto = não commita.
