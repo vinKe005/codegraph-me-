@@ -24,6 +24,7 @@ from cobol_lineage.graph import CONFIG
 
 from .lsp_client import AsyncLSPClient, declaration_symbol, position_to_byte_offset, workspace_edits
 from .mutation import ByteEdit, MutationEngine, source_file
+from .test_runner import GraphTestRunner
 from .query import Query, changed_paths
 
 TRUNCATED = "\n[Response truncated by local budget.]"
@@ -280,6 +281,35 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
                 changed_paths(root, diff), load_config().get("test_patterns", TEST_PATTERNS)
             )
         return answer(query)
+
+    runner = GraphTestRunner(root)
+
+    async def run_graph_tests(select):
+        def discover():
+            patterns = ["tests/*.rs", "tests.rs", "test_*.rs", "*_test.rs", *load_config().get("test_patterns", [])]
+            graph = Query(root, tests_only=True, test_patterns=patterns)
+            return graph.find_tests(select(graph))
+        try:
+            rows = await runner.run(await asyncio.to_thread(discover))
+        except (OSError, ValueError, sqlite3.Error) as error:
+            rows = [str(error)]
+        return ToolResult(content="\n".join(rows))
+
+    @server.tool
+    async def graph_test_node(node_id: str) -> ToolResult:
+        """Run tests linked to an exact CodeGraph node ID."""
+        return await run_graph_tests(lambda graph: [node_id])
+
+    @server.tool
+    async def graph_test_area(path_prefix: str) -> ToolResult:
+        """Run tests linked to nodes at a repository-relative path."""
+        path = Path(path_prefix)
+        if path.is_absolute() or ".." in path.parts:
+            return ToolResult(content="Informe um caminho relativo ao projeto.")
+        return await run_graph_tests(lambda graph: [
+            identity for identity, node in graph.nodes.items()
+            if node.get("path") and Path(node["path"]).is_relative_to(path)
+        ])
 
     @server.tool
     def token_usage() -> ToolResult:

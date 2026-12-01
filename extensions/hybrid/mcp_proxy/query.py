@@ -65,9 +65,14 @@ STRUCTURAL_DEPENDENCY = {"calls", "imports", "references", "extends", "implement
 
 
 class Query:
-    def __init__(self, root, structure=False):
+    def __init__(self, root, structure=False, *, test_patterns=None, tests_only=False):
         state = root / OUTPUT
-        if structure:
+        self.test_patterns = test_patterns if test_patterns is not None else ("tests/*.rs", "tests.rs", "test_*.rs", "*_test.rs")
+        if tests_only:
+            index = read_index(root)
+            lineage = {"nodes": [], "edges": [], "generation": None, "diagnostics": []}
+            generation, self.risk = None, {}
+        elif structure:
             with ThreadPoolExecutor(max_workers=3) as pool:
                 local = pool.submit(read_lineage, state)
                 native = pool.submit(read_index, root)
@@ -90,9 +95,12 @@ class Query:
                 self.impact[edge["source"]].append((edge["target"], edge))
                 if edge["kind"] == "defines":
                     self.impact[edge["target"]].append((edge["source"], edge))
+        self.test_incoming = defaultdict(list)
         for edge in index["edges"]:
             if edge["source"] not in self.nodes or edge["target"] not in self.nodes:
                 continue
+            if edge["kind"] in {"calls", "references", "imports"}:
+                self.test_incoming[edge["target"]].append((edge["source"], edge))
             if edge["kind"] in STRUCTURAL_DEPENDENCY:
                 self.impact[edge["target"]].append((edge["source"], edge))
             elif edge["kind"] == "contains":
@@ -176,6 +184,23 @@ class Query:
                 score_text = f' | {risk["risk"]} {risk["score"]:.3f}' if risk else ""
                 rows.append(f'{self.description(identity)}{score_text} | {node.get("signature") or ""}'.rstrip(" |"))
         return rows
+
+    def find_tests(self, target_nodes: list[str]) -> dict[str, list[dict]]:
+        visited, _ = self.walk([node for node in target_nodes if node in self.nodes], self.test_incoming)
+        found = defaultdict(list)
+        for identity in sorted(visited):
+            node = self.nodes[identity]
+            if node["kind"] not in {"function", "method"} or not node.get("path"):
+                continue
+            language = node.get("language")
+            if language == "python" and node["kind"] == "function" and node["name"].startswith("test_"):
+                found[language].append(node)
+            elif language == "rust" and (
+                "#[test]" in (node.get("signature") or "")
+                or any(Path(node["path"]).match(pattern) for pattern in self.test_patterns)
+            ):
+                found[language].append(node)
+        return dict(found)
 
     def tests(self, diff_paths, patterns):
         seeds = defaultdict(list)

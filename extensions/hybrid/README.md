@@ -192,3 +192,12 @@ build and tests to check linking, module loading, and browser behavior.
 
 `--risk-report` supports Rust, C and JavaScript items that CodeGraph indexes. For HTML,
 CSS and standalone assembly the command reports that graph coverage is unavailable.
+
+### Run tests selected by the graph
+
+With a current CodeGraph index, call `graph_test_node(node_id)` or
+`graph_test_area(path_prefix)`. The area accepts a repository-relative directory
+or file. Selection follows incoming calls, references and imports. Rust tests use
+Cargo's test inventory to resolve exact names. Python tests require pytest in
+the proxy's Python environment. Use `test_patterns` to add Rust test file
+patterns. An empty selection returns immediately.
