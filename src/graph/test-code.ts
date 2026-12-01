@@ -24,14 +24,25 @@ const CFG_TEST = /^#\[cfg\((?:test\)|all\((?:.*,\s*)?test\s*[,)])/;
 /** A project file's source, or undefined when it can't be read. */
 export type SourceReader = (filePath: string) => string | undefined;
 
-/** `node` is test code. `readSource` reads project files, for the Rust readings; without it they are skipped. */
+/** A language's reading of the source: whether `node` sits in test code that only the file's text shows. */
+type SourceTestReading = (node: Node, readSource: SourceReader) => boolean;
+
+/** Readers by `node.language`. A language with no entry has only the path and qualified-name readings. */
+const SOURCE_TEST_READINGS: Readonly<Record<string, SourceTestReading>> = {
+  rust: (node, readSource) => {
+    const source = readSource(node.filePath);
+    if (source !== undefined && inCfgTestModule(source, node.startLine)) return true;
+    return inCfgTestFile(node.filePath.replace(/\\/g, '/'), readSource);
+  },
+};
+
+/** `node` is test code. `readSource` reads project files, for the source readings (Rust); without it they are skipped. */
 export function isTestCode(node: Node, readSource?: SourceReader): boolean {
   if (isTestFile(node.filePath)) return true;
   if (node.qualifiedName && isTestScope(node.qualifiedName)) return true;
-  if (node.language !== 'rust' || !readSource) return false;
-  const source = readSource(node.filePath);
-  if (source !== undefined && inCfgTestModule(source, node.startLine)) return true;
-  return inCfgTestFile(node.filePath.replace(/\\/g, '/'), readSource);
+  const reading = Object.hasOwn(SOURCE_TEST_READINGS, node.language) ? SOURCE_TEST_READINGS[node.language] : undefined;
+  if (!reading || !readSource) return false;
+  return reading(node, readSource);
 }
 
 /**

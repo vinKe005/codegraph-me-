@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
@@ -26,9 +27,10 @@ from .lsp_client import AsyncLSPClient, declaration_symbol, position_to_byte_off
 from .mutation import ByteEdit, MutationEngine, source_file
 from .test_runner import GraphTestRunner
 from .query import Query, changed_paths
+from .languages import ADAPTERS, adapter_for, clean_test_patterns, default_scope_patterns
 
 TRUNCATED = "\n[Response truncated by local budget.]"
-TEST_PATTERNS = ["test_*.py", "*_test.py", "test-*.R", "tests/*.R", "tests/testthat/*.R"]
+TEST_PATTERNS = default_scope_patterns()
 
 
 def rust_snapshot(root, source, node):
@@ -232,14 +234,21 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
     )
     provider = ProxyProvider(lambda: ProxyClient(transport))
     meter = ResponseBudget(root, cap, metrics, token_count, budget, high_usage)
-    client = AsyncLSPClient(os.environ.get("HYBRID_RUST_ANALYZER", "rust-analyzer"), root)
+    clients = {}
+
+    def lsp_client(backend):
+        # Um cliente LSP por linguagem, criado só quando a primeira operação o exige.
+        if backend.language_id not in clients:
+            clients[backend.language_id] = AsyncLSPClient(backend.command(), root)
+        return clients[backend.language_id]
 
     @asynccontextmanager
     async def lifespan(server):
         try:
             yield {}
         finally:
-            await client.shutdown()
+            for client in clients.values():
+                await client.shutdown()
 
     server = FastMCP(
         "CodeGraph Hybrid", lifespan=lifespan,
@@ -259,7 +268,13 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
 
     def load_config():
         config_path = root / CONFIG
-        return json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+        config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+        if isinstance(config, dict) and "test_patterns" in config:
+            patterns, warning = clean_test_patterns(config["test_patterns"])
+            if warning:
+                print(warning, file=sys.stderr)
+                del config["test_patterns"]
+        return config
 
     @server.tool
     def trace_data_field(campo: str) -> ToolResult:
@@ -286,8 +301,7 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
 
     async def run_graph_tests(select):
         def discover():
-            patterns = ["tests/*.rs", "tests.rs", "test_*.rs", "*_test.rs", *load_config().get("test_patterns", [])]
-            graph = Query(root, tests_only=True, test_patterns=patterns)
+            graph = Query(root, tests_only=True, test_patterns=load_config().get("test_patterns", []))
             return graph.find_tests(select(graph))
         try:
             rows = await runner.run(await asyncio.to_thread(discover))
@@ -327,24 +341,33 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
 
         @server.tool
         def graph_mutation_targets(symbol: str) -> ToolResult:
-            """Find source-backed Rust declarations for semantic rename."""
+            """Find source-backed declarations of languages with a rename backend."""
             def query():
                 graph = Query(root, structure=True)
                 roots = graph.resolve(symbol)
                 targets, _ = graph.walk(roots, graph.outgoing)
                 return [f"{identity} | {graph.description(identity)}"
                         for identity in sorted(targets, key=lambda node: (node not in roots, node))
-                        if graph.nodes[identity].get("language") == "rust" and graph.nodes[identity].get("path")] or ["No source-backed nodes found."]
+                        if getattr(adapter_for(graph.nodes[identity].get("language")), "rename_backend", None)
+                        and graph.nodes[identity].get("path")] or ["No source-backed nodes found."]
             return answer(query)
 
-        async def preview_edit(node_id, plan):
+        async def preview_edit(tool, backend_name, node_id, plan):
             try:
                 graph = Query(root, structure=True)
                 node = graph.nodes.get(node_id)
-                if not node or node.get("language") != "rust" or not node.get("path"):
-                    raise ValueError("Select an indexed Rust declaration.")
+                if not node or not node.get("path"):
+                    raise ValueError(f"{tool}: selecione uma declaração indexada com arquivo de origem.")
+                adapter = adapter_for(node.get("language"))
+                backend = getattr(adapter, backend_name, None)
+                # Hoje só a lógica Rust (rust_declaration/rust_rename_edits) existe; outro backend não a roda em silêncio.
+                if backend is None or backend.language_id != "rust":
+                    caps = ", ".join(adapter.capabilities()) if adapter else "nenhuma"
+                    return ToolResult(content=f'{tool}: não suportado para {node.get("language") or "linguagem desconhecida"}'
+                                              f" (capacidades: {caps})")
+                client = lsp_client(getattr(adapter, backend_name))
                 source = source_file(root, node["path"])
-                edits, versions = await plan(source, node)
+                edits, versions = await plan(client, source, node)
                 affected, _ = graph.walk([node_id], graph.impact, depth=3)
                 scores = [graph.risk[n]["score"] for n in affected if n in graph.risk]
                 risk = f"R risk {max(scores):.3f}" if scores else "R risk unavailable"
@@ -359,22 +382,24 @@ def create_server(root, command="codegraph", budget=8192, metrics=False, tokeniz
 
         @server.tool
         async def graph_rename_symbol(node_id: str, new_name: str) -> ToolResult:
-            """Preview a semantic Rust workspace rename for an indexed declaration."""
-            return await preview_edit(node_id, lambda source, node: rust_rename_edits(
-                client, root, source, node, new_name))
+            """Preview a semantic workspace rename for an indexed declaration (languages with a rename backend)."""
+            return await preview_edit("graph_rename_symbol", "rename_backend", node_id,
+                                      lambda client, source, node: rust_rename_edits(
+                                          client, root, source, node, new_name))
 
         @server.tool
         async def graph_delete_code(node_id: str, start_line: int | None = None,
                                     end_line: int | None = None) -> ToolResult:
-            """Preview deletion of a Rust declaration or inclusive 1-based file lines within it."""
-            async def plan(source, node):
+            """Preview deletion of a declaration or inclusive 1-based file lines within it (languages with a delete backend)."""
+            async def plan(client, source, node):
                 async with rust_declaration(client, root, source, node) as (versions, data, symbol):
                     edit = deletion_edit(node["path"], data, symbol["range"], start_line, end_line)
                     return [edit], versions
-            return await preview_edit(node_id, plan)
+            return await preview_edit("graph_delete_code", "delete_backend", node_id, plan)
 
         def writable_target(path):
-            return path.suffix == ".rs"
+            return any(path.suffix in adapter.source_suffixes for adapter in ADAPTERS.values()
+                       if adapter.rename_backend or adapter.delete_backend)
 
         @server.tool
         def graph_commit_transaction(tx_id: str, approved: bool = False) -> ToolResult:

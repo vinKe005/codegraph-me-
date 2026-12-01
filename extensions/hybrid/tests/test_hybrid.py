@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import closing
 import json
 import os
 import shutil
@@ -78,10 +79,11 @@ class IntegrationTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        # create_server resolve a raiz; no Windows o temp usa nome curto (TOLIVE~1) e source_file exige caminho resolvido.
+        self.root = Path(temporary.name).resolve()
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         (self.root / ".codegraph").mkdir()
-        with sqlite3.connect(self.root / ".codegraph/codegraph.db") as db:
+        with closing(sqlite3.connect(self.root / ".codegraph/codegraph.db")) as db, db:
             schema = Path(__file__).resolve().parents[3] / "src/db/schema.sql"
             db.executescript(schema.read_text())
             db.executemany("""INSERT INTO nodes
@@ -172,7 +174,7 @@ def independent():
                 preview = result.content[0].text
                 if budget == 128:
                     self.assertIn("Preview exceeds", preview)
-                    with sqlite3.connect(self.root / OUTPUT / "mutations.db") as db:
+                    with closing(sqlite3.connect(self.root / OUTPUT / "mutations.db")) as db:
                         for table in ("files", "plans"):
                             self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
                     return
@@ -209,6 +211,7 @@ def independent():
         with self.assertRaises(ValueError):
             position_offset("😀".encode(), {"line": 0, "character": 1}, "utf-16")
 
+    @unittest.skipIf(os.name == "nt", "Windows nao aceita \n nem \x1e em nomes de arquivo")
     def test_git_history_preserves_unusual_paths_and_commit_boundaries(self):
         paths = ["\netl.py", "model\x1e.R"]
         for path in paths:
@@ -360,3 +363,219 @@ fit <- lm(value ~ 1, data = model_data)
         self.assertLessEqual(count(response), 13)
         self.assertIn("truncated", response)
         self.assertLess(len(response.encode()), len(raw.encode()))
+
+
+def fake_query(nodes, callers, patterns=()):
+    """Query mínimo em memória: `callers` mapeia alvo -> ids que o chamam."""
+    from collections import defaultdict
+    query = Query.__new__(Query)
+    query.nodes = {node["id"]: node for node in nodes}
+    query.test_patterns = patterns
+    query.test_incoming = defaultdict(list)
+    for target, sources in callers.items():
+        for source in sources:
+            query.test_incoming[target].append((source, {"source": source, "target": target, "kind": "calls"}))
+    return query
+
+
+def no(identity, name, language, path, kind="function", qualified=None, signature=None):
+    return dict(id=identity, name=name, language=language, path=path, kind=kind,
+                qualified_name=qualified or name, signature=signature)
+
+
+class LanguageAdapterTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+
+    def test_unknown_or_missing_language_is_unsupported(self):
+        from mcp_proxy.languages import Unsupported, adapter_for, test_command
+        self.assertIsNone(adapter_for(None))
+        self.assertIsNone(adapter_for("cobol-xyz"))
+        for language in (None, "cobol-xyz", "go", "typescript"):
+            node = no("x", "TestX", language, "a_test.go")
+            self.assertIsInstance(test_command(node, self.root), Unsupported)
+
+    def test_registry_keyed_by_language_not_suffix(self):
+        from mcp_proxy.languages import adapter_for
+        self.assertEqual(adapter_for("rust").source_suffixes, (".rs",))
+        self.assertEqual(adapter_for("python").source_suffixes, (".py",))
+        self.assertIsNone(adapter_for(".rs"))
+
+    def test_python_class_and_function_detection(self):
+        from mcp_proxy.languages import adapter_for
+        python = adapter_for("python")
+        self.assertTrue(python.is_test(no("a", "test_a", "python", "t.py"), ()))
+        self.assertTrue(python.is_test(no("b", "test_b", "python", "t.py", "method", "TestX.test_b"), ()))
+        self.assertFalse(python.is_test(no("c", "test_c", "python", "t.py", "method", "Helper.test_c"), ()))
+        self.assertFalse(python.is_test(no("d", "helper", "python", "t.py"), ()))
+
+    def test_rust_inline_versus_tests_directory(self):
+        from mcp_proxy.languages import adapter_for
+        rust = adapter_for("rust")
+        patterns = adapter_for("rust").test_patterns
+        self.assertTrue(rust.is_test(no("a", "inline", "rust", "src/lib.rs", signature="#[test] fn inline()"), patterns))
+        self.assertFalse(rust.is_test(no("b", "helper", "rust", "src/lib.rs", signature="fn helper()"), patterns))
+        self.assertTrue(rust.is_test(no("c", "helper", "rust", "crate/tests/it.rs", signature="fn helper()"), patterns))
+
+    def test_argv_identical_to_previous_behavior(self):
+        import sys
+        from mcp_proxy.test_runner import GraphTestRunner
+        (self.root / "pkg/tests").mkdir(parents=True)
+        (self.root / "pkg/src").mkdir()
+        (self.root / "pkg/Cargo.toml").write_text("[package]\n")
+        for name in ("pkg/tests/it.rs", "pkg/src/lib.rs", "t.py"):
+            (self.root / name).write_text("")
+        runner = GraphTestRunner(self.root)
+        self.assertEqual(runner.selector(no("p", "test_p", "python", "t.py"), "python"),
+                         ([sys.executable, "-m", "pytest", "-q", "--", str(self.root / "t.py") + "::test_p"], False))
+        self.assertEqual(runner.selector(no("q", "test_q", "python", "t.py", "method", "TestK.test_q"), "python"),
+                         ([sys.executable, "-m", "pytest", "-q", "--", str(self.root / "t.py") + "::TestK::test_q"], False))
+        manifest = str(self.root / "pkg/Cargo.toml")
+        self.assertEqual(runner.selector(no("r", "x", "rust", "pkg/tests/it.rs"), "rust"),
+                         (["cargo", "test", "--manifest-path", manifest, "--test", "it"], True))
+        self.assertEqual(runner.selector(no("s", "y", "rust", "pkg/src/lib.rs"), "rust"),
+                         (["cargo", "test", "--manifest-path", manifest], True))
+        with self.assertRaises(ValueError):
+            runner.selector(no("o", "test_o", "python", "../fora.py"), "python")
+        with self.assertRaises(ValueError):
+            runner.selector(no("g", "TestG", "go", "t_test.go"), "go")
+
+    def test_find_tests_lists_go_and_typescript_without_executor(self):
+        from mcp_proxy.test_runner import GraphTestRunner
+        nodes = [no("lib", "f", "go", "lib.go"),
+                 no("tgo", "TestF", "go", "lib_test.go"),
+                 no("tts", "works", "typescript", "src/lib.test.ts"),
+                 no("tpy", "test_f", "python", "test_lib.py"),
+                 no("plain", "helper", "go", "util.go")]
+        query = fake_query(nodes, {"lib": ["tgo", "tts", "tpy", "plain"]})
+        found = query.find_tests(["lib"])
+        self.assertEqual(sorted(found), ["go", "python", "typescript"])
+        self.assertEqual([n["id"] for n in found["go"]], ["tgo"])
+        rows = asyncio.run(GraphTestRunner(self.root).run({"go": found["go"], "typescript": found["typescript"]}))
+        self.assertTrue(any("detectado, sem executor para go" in row for row in rows), rows)
+        self.assertTrue(any("detectado, sem executor para typescript" in row for row in rows), rows)
+        self.assertFalse(any("Nenhum teste mapeado" in row for row in rows), rows)
+        self.assertEqual(asyncio.run(GraphTestRunner(self.root).run({}))[0],
+                         "Nenhum teste mapeado no grafo atinge este código")
+
+    def test_go_exige_prefixo_de_teste_oficial(self):
+        from mcp_proxy.languages import adapter_for
+        go = adapter_for("go")
+        self.assertFalse(go.is_test(no("h", "helper", "go", "a_test.go"), ()))
+        self.assertFalse(go.is_test(no("t", "Testing", "go", "a_test.go"), ()))
+        self.assertFalse(go.is_test(no("m", "TestFoo", "go", "a_test.go", "method", "S.TestFoo"), ()))
+        self.assertFalse(go.is_test(no("o", "TestFoo", "go", "a.go"), ()))
+        for name in ("TestFoo", "Test", "BenchmarkX", "Example", "Test_x"):
+            self.assertTrue(go.is_test(no("v", name, "go", "a_test.go"), ()), name)
+
+    def test_sem_executor_uma_linha_por_arquivo(self):
+        from mcp_proxy.test_runner import GraphTestRunner
+        nodes = [no(f"it{i}", f"cb{i}", "typescript", "src/lib.test.ts") for i in range(5)]
+        rows = asyncio.run(GraphTestRunner(self.root).run({"typescript": nodes}))
+        self.assertEqual(len(rows), 1, rows)
+        self.assertIn("src/lib.test.ts", rows[0])
+
+    def test_rust_rejeita_stem_de_teste_iniciado_em_hifen(self):
+        from mcp_proxy.test_runner import GraphTestRunner
+        (self.root / "pkg/tests").mkdir(parents=True)
+        (self.root / "pkg/Cargo.toml").write_text("[package]\n")
+        for name in ("-x.rs", "--config=arq.rs", "foo.rs"):
+            (self.root / "pkg/tests" / name).write_text("")
+        runner = GraphTestRunner(self.root)
+        for name in ("-x.rs", "--config=arq.rs"):
+            with self.assertRaises(ValueError):
+                runner.selector(no("r", "x", "rust", "pkg/tests/" + name), "rust")
+        self.assertEqual(runner.selector(no("r", "x", "rust", "pkg/tests/foo.rs"), "rust"),
+                         (["cargo", "test", "--manifest-path", str(self.root / "pkg/Cargo.toml"),
+                           "--test", "foo"], True))
+
+    def test_test_patterns_da_config_invalidos_sao_ignorados_com_aviso(self):
+        from mcp_proxy.languages import clean_test_patterns
+        self.assertEqual(clean_test_patterns(["a_*.rs", "t/*.rs"]), (["a_*.rs", "t/*.rs"], None))
+        for invalid in ("*", "tests/*.rs", ["ok.rs", ""], ["ok.rs", 3], ["*"], ["**/*"], {"a": 1}, []):
+            patterns, warning = clean_test_patterns(invalid)
+            if invalid == []:
+                self.assertEqual((patterns, warning), ([], None))
+                continue
+            self.assertIsNone(patterns, invalid)
+            self.assertIn("test_patterns", warning)
+
+    def test_sem_executor_trunca_lista_longa(self):
+        from mcp_proxy.test_runner import GraphTestRunner
+        nodes = [no(f"n{i}", f"cb{i}", "typescript", f"src/f{i}.test.ts") for i in range(60)]
+        rows = asyncio.run(GraphTestRunner(self.root).run({"typescript": nodes}))
+        self.assertEqual(len(rows), 51, len(rows))
+        self.assertEqual(rows[-1], "… e 10 outros")
+
+    def test_find_tests_python_class_method(self):
+        nodes = [no("lib", "f", "python", "lib.py"),
+                 no("m", "test_f", "python", "test_lib.py", "method", "TestLib.test_f")]
+        found = fake_query(nodes, {"lib": ["m"]}).find_tests(["lib"])
+        self.assertEqual([n["id"] for n in found["python"]], ["m"])
+
+
+class UnsupportedLanguageMutationTest(unittest.TestCase):
+    def test_preview_in_python_node_reports_unsupported_in_text(self):
+        from fastmcp import Client
+        temporary = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        (root / ".codegraph").mkdir()
+        (root / "mod.py").write_text("def f():\n    pass\n")
+        db = sqlite3.connect(root / ".codegraph/codegraph.db")
+        try:
+            db.executescript((Path(__file__).resolve().parents[3] / "src/db/schema.sql").read_text())
+            db.execute("""INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line,
+                end_line, start_column, end_column, signature, updated_at)
+                VALUES ('f', 'function', 'f', 'f', 'mod.py', 'python', 1, 2, 0, 1, 'f()', 0)""")
+            db.commit()
+        finally:
+            db.close()
+        build(root)
+
+        async def run():
+            async with Client(create_server(root, "codegraph-inexistente", enable_mutations=True)) as client:
+                for tool, args in (("graph_rename_symbol", {"node_id": "f", "new_name": "g"}),
+                                   ("graph_delete_code", {"node_id": "f"})):
+                    result = await client.call_tool(tool, args, raise_on_error=False)
+                    self.assertFalse(result.is_error)
+                    text = result.content[0].text
+                    self.assertIn(f"{tool}: não suportado para python", text)
+                    self.assertIn("capacidades:", text)
+                    self.assertNotIn("Select an indexed", text)
+        asyncio.run(run())
+
+    def test_backend_nao_rust_responde_nao_suportado(self):
+        import dataclasses
+        from unittest import mock
+        from fastmcp import Client
+        from mcp_proxy.languages import ADAPTERS, LspBackend
+        temporary = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        (root / ".codegraph").mkdir()
+        (root / "mod.py").write_text("def f():\n    pass\n")
+        db = sqlite3.connect(root / ".codegraph/codegraph.db")
+        try:
+            db.executescript((Path(__file__).resolve().parents[3] / "src/db/schema.sql").read_text())
+            db.execute("""INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line,
+                end_line, start_column, end_column, signature, updated_at)
+                VALUES ('f', 'function', 'f', 'f', 'mod.py', 'python', 1, 2, 0, 1, 'f()', 0)""")
+            db.commit()
+        finally:
+            db.close()
+        build(root)
+        outro = dataclasses.replace(ADAPTERS["python"], rename_backend=LspBackend("X_LSP", "x-lsp", "python"))
+
+        async def run():
+            async with Client(create_server(root, "codegraph-inexistente", enable_mutations=True)) as client:
+                result = await client.call_tool("graph_rename_symbol", {"node_id": "f", "new_name": "g"},
+                                                raise_on_error=False)
+                self.assertFalse(result.is_error)
+                self.assertIn("não suportado", result.content[0].text)
+        with mock.patch.dict(ADAPTERS, {"python": outro}):
+            asyncio.run(run())

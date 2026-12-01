@@ -9,6 +9,8 @@ from pathlib import Path
 from cobol_lineage.build import OUTPUT
 from cobol_lineage.structural import read_index
 
+from .languages import adapter_for
+
 
 def read_lineage(state):
     path = state / "lineage_graph.json"
@@ -67,7 +69,7 @@ STRUCTURAL_DEPENDENCY = {"calls", "imports", "references", "extends", "implement
 class Query:
     def __init__(self, root, structure=False, *, test_patterns=None, tests_only=False):
         state = root / OUTPUT
-        self.test_patterns = test_patterns if test_patterns is not None else ("tests/*.rs", "tests.rs", "test_*.rs", "*_test.rs")
+        self.test_patterns = test_patterns if test_patterns is not None else ()
         if tests_only:
             index = read_index(root)
             lineage = {"nodes": [], "edges": [], "generation": None, "diagnostics": []}
@@ -192,14 +194,9 @@ class Query:
             node = self.nodes[identity]
             if node["kind"] not in {"function", "method"} or not node.get("path"):
                 continue
-            language = node.get("language")
-            if language == "python" and node["kind"] == "function" and node["name"].startswith("test_"):
-                found[language].append(node)
-            elif language == "rust" and (
-                "#[test]" in (node.get("signature") or "")
-                or any(Path(node["path"]).match(pattern) for pattern in self.test_patterns)
-            ):
-                found[language].append(node)
+            adapter = adapter_for(node.get("language"))
+            if adapter and adapter.is_test(node, self.test_patterns):
+                found[adapter.name].append(node)
         return dict(found)
 
     def tests(self, diff_paths, patterns):

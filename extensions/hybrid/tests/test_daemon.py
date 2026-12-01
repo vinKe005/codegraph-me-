@@ -2,13 +2,26 @@ import asyncio
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 
 from mcp_proxy.lsp_client import AsyncLSPClient
 
 
-@unittest.skipUnless(shutil.which("cargo") and shutil.which("rust-analyzer"), "Rust toolchain required")
+def rust_analyzer_usable():
+    # No Windows o rustup instala um atalho rust-analyzer.exe mesmo sem o componente; so rodar revela.
+    binary = os.getenv("HYBRID_RUST_ANALYZER") or shutil.which("rust-analyzer")
+    if not binary:
+        return False
+    try:
+        return subprocess.run([binary, "--version"], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+@unittest.skipUnless(shutil.which("cargo") and rust_analyzer_usable(),
+                     "Rust toolchain required (cargo and a working rust-analyzer)")
 class DaemonTest(unittest.IsolatedAsyncioTestCase):
     async def test_multiplex_restart_and_shutdown(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -4,8 +4,11 @@ import asyncio
 import os
 import re
 import signal
-import sys
 from pathlib import Path
+
+from .languages import Unsupported, adapter_for
+
+MAX_SKIPPED = 50
 
 
 async def capture(stream, limit):
@@ -52,28 +55,30 @@ class GraphTestRunner:
     def selector(self, node, language):
         path = (self.root / node["path"]).resolve()
         name = node["name"]
-        suffix = ".rs" if language == "rust" else ".py"
-        if not path.is_relative_to(self.root) or path.suffix != suffix or not path.is_file() or not name.isidentifier():
+        adapter = adapter_for(language)
+        if adapter is None or adapter.build_command is None:
+            raise ValueError(f"Sem executor de testes para {language}.")
+        if (not path.is_relative_to(self.root) or path.suffix not in adapter.source_suffixes
+                or not path.is_file() or not name.isidentifier()):
             raise ValueError("Seletor de teste inválido no índice.")
-        if language == "python":
-            qualified = (node.get("qualified_name") or name).split(".")
-            parent = qualified[-2:-1]
-            parts = [*parent, name] if parent and parent[0].startswith("Test") else [name]
-            return [sys.executable, "-m", "pytest", "-q", "--", str(path) + "::" + "::".join(parts)], False
-        manifest = next((parent / "Cargo.toml" for parent in path.parents
-                         if parent.is_relative_to(self.root) and (parent / "Cargo.toml").is_file()), None)
-        if manifest is None:
-            raise ValueError("Cargo.toml não encontrado para o teste.")
-        args = ["cargo", "test", "--manifest-path", str(manifest)]
-        relative = path.relative_to(manifest.parent)
-        if relative.parts[0] == "tests":
-            args += ["--test", Path(relative.parts[1]).stem]
-        return args, True
+        command = adapter.test_command(node, self.root)
+        if isinstance(command, Unsupported):
+            raise ValueError(command.reason)
+        return command, adapter.inventory
 
     async def run(self, tests):
+        # Sem executor: uma linha por arquivo (callbacks `it(...)` não inflam o relatório).
+        skipped = [f'detectado, sem executor para {language}: {path} ({sum(n["path"] == path for n in nodes)} símbolos)'
+                   for language, nodes in tests.items()
+                   if (adapter_for(language) is None or adapter_for(language).build_command is None)
+                   for path in dict.fromkeys(n["path"] for n in nodes)]
+        if len(skipped) > MAX_SKIPPED:
+            skipped = [*skipped[:MAX_SKIPPED], f"… e {len(skipped) - MAX_SKIPPED} outros"]
+        tests = {language: nodes for language, nodes in tests.items()
+                 if adapter_for(language) is not None and adapter_for(language).build_command is not None}
         count = sum(map(len, tests.values()))
         if not count:
-            return ["Nenhum teste mapeado no grafo atinge este código"]
+            return skipped or ["Nenhum teste mapeado no grafo atinge este código"]
         passed, failed = [], []
         inventories = {}
         for language, nodes in tests.items():
@@ -107,4 +112,4 @@ class GraphTestRunner:
                 except (OSError, ValueError) as error:
                     failed.append(f"{label} — {error}")
         return [f"{count} encontrados | {len(passed)} passaram | {len(failed)} falharam ou não executaram",
-                *("FALHA " + entry for entry in failed), *("OK " + label for label in passed)]
+                *("FALHA " + entry for entry in failed), *("OK " + label for label in passed), *skipped]

@@ -5028,7 +5028,9 @@ export class ToolHandler {
       // below applies unchanged, so bare English words still can't seed a
       // same-named local. Callables keep priority via the body-size sort.
       const SEEDABLE = new Set([...CALLABLE, 'variable', 'constant']);
-      const isTestPath = (p: string) => /(^|\/)(tests?|specs?|__tests__|testdata|mocks?|fixtures?)\//i.test(p) || /\.(test|spec)\.[a-z]+$/i.test(p);
+      // Leitura estreita de teste (isTestPath: `_test.go`, `test_x.py`, pastas de teste) + `fixtures/`
+      // (a regex antiga ja cobria). NAO usar isTestFile: ele tambem exclui examples/integration/demos.
+      const isSeedTestPath = (p: string) => isTestPath(p) || /(^|\/)fixtures?\//i.test(p);
       const bodyLines = (n: Node) => Math.max(0, (n.endLine ?? n.startLine) - n.startLine);
       const callerCount = (n: Node) => { try { return cg.getCallers(n.id).length; } catch { return 0; } };
       const tokens = exploreQueryTokens(matchQuery);
@@ -5113,7 +5115,7 @@ export class ToolHandler {
           }
         }
         let cands = raw
-          .filter((n) => SEEDABLE.has(n.kind) && !isTestPath(n.filePath))
+          .filter((n) => SEEDABLE.has(n.kind) && !isSeedTestPath(n.filePath))
           .sort((a, b) => (bodyLines(b) > 1 ? 1 : 0) - (bodyLines(a) > 1 ? 1 : 0) || bodyLines(b) - bodyLines(a));
         // Field-name seeding fallback (#1196): a camelCase token that names NO
         // definition of its own is usually an object-literal key / API field
@@ -5132,7 +5134,7 @@ export class ToolHandler {
               kinds: ['function', 'method', 'component', 'variable', 'constant'],
               limit: 60,
             })
-            .filter((n) => SEEDABLE.has(n.kind) && !isTestPath(n.filePath))
+            .filter((n) => SEEDABLE.has(n.kind) && !isSeedTestPath(n.filePath))
             .filter((n) => {
               const idx = n.name.toLowerCase().indexOf(lcToken);
               if (idx < 0) return false;
